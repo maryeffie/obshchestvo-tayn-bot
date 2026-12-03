@@ -10,10 +10,11 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 
-from aiogram import Dispatcher
+from aiogram import Dispatcher, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommand, ErrorEvent
+from aiogram.filters import CommandStart
+from aiogram.types import BotCommand, ErrorEvent, Message
 from aiohttp import web
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -88,6 +89,23 @@ def build_error_handler(app: App):
     return on_error
 
 
+def _group_hint_router(settings) -> Router:
+    """В группах бот не ведёт сценарии: только короткая подсказка на /start.
+
+    Иначе приветствие с кнопками оплаты появлялось в общем чате клуба.
+    """
+    router = Router(name="group_hint")
+
+    @router.message(CommandStart())
+    async def group_start(message: Message) -> None:
+        await message.answer(
+            "Я работаю в личных сообщениях — напишите мне туда, и я всё покажу.\n\n"
+            f"👉 {settings.support_contact or 'https://t.me/society_secrets_bot'}"
+        )
+
+    return router
+
+
 async def main() -> None:
     settings = load_settings()
     setup_logging(settings.log_level)
@@ -96,14 +114,13 @@ async def main() -> None:
     app = await App.build(settings)
 
     dispatcher = Dispatcher(storage=MemoryStorage())
+    dispatcher.include_router(_group_hint_router(settings))
     dispatcher.include_router(admin.build_router(app))
     dispatcher.include_router(user.build_router(app))
     dispatcher.errors.register(build_error_handler(app))
 
     # --- HTTP-сервер для вебхуков Prodamus -------------------------------
-    # URL перехода на оплату содержит секретный идентификатор заказа;
-    # не записываем URL запросов в access log приложения.
-    runner = web.AppRunner(create_webhook_app(app), access_log=None)
+    runner = web.AppRunner(create_webhook_app(app))
     await runner.setup()
     site = web.TCPSite(runner, host=settings.webhook_host, port=settings.webhook_port)
     await site.start()
