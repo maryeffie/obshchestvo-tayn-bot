@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from ..config import Settings
 from ..db import Database
-from ..utils import fmt_price, from_iso, to_iso, utcnow
+from ..utils import fmt_date, fmt_price, from_iso, human_username, to_iso, utcnow
 from .access import AccessService
 from .payments import PaymentProcessor
 
@@ -98,6 +98,15 @@ class ScheduledTasks:
             await self.db.set_reminder_stage(user["tg_id"], stage, user["paid_until"])
             if ok:
                 sent += 1
+            else:
+                # человек заблокировал бота или удалил чат — молча терять напоминание нельзя
+                await self.access.notify_admins(
+                    "⚠️ <b>Напоминание о продлении не доставлено</b>\n\n"
+                    f"Участник: {human_username(user)}\n"
+                    f"ID: <code>{user['tg_id']}</code>\n"
+                    f"Доступ до: {fmt_date(paid_until, self.settings.timezone)}\n\n"
+                    "Скорее всего человек заблокировал бота — напишите ему сами."
+                )
         return sent
 
     async def _renewal_url(self, tg_id: int) -> tuple[str | None, str | None]:

@@ -143,3 +143,40 @@ def test_existing_broken_records_are_repaired_on_start() -> None:
         await again.close()
 
     asyncio.run(scenario())
+
+
+def test_reminders_screen_shows_who_is_already_notified() -> None:
+    async def scenario() -> None:
+        from bot.handlers import admin as admin_handlers
+        from tests.test_handlers import FakeMessage, _handler
+
+        app = await make_app()
+        await _user_with_period(app, 810, 2, no_auto_renew=True)
+        await _user_with_period(app, 811, 2, no_auto_renew=True)
+        await app.tasks.tick()  # напоминание ушло обоим
+
+        router = admin_handlers.build_router(app)  # type: ignore[arg-type]
+        listing = FakeMessage("/reminders", user_id=111)
+        await _handler(router, "message", "cmd_reminders")(listing)
+        text = listing.answers[-1]["text"]
+        assert "отправлено" in text
+        assert "уйдёт в ближайшие 10 минут" not in text
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_admin_is_warned_when_reminder_cannot_be_delivered() -> None:
+    async def scenario() -> None:
+        app = await make_app()
+        await _user_with_period(app, 812, 2, no_auto_renew=True)
+        app.bot.blocked_users.add(812)
+
+        await app.tasks.tick()
+
+        warning = app.bot.texts_to(111)[-1]
+        assert "не доставлено" in warning
+        assert "812" in warning
+        await app.db.close()
+
+    asyncio.run(scenario())

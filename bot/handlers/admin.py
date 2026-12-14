@@ -331,15 +331,25 @@ def build_router(app: App) -> Router:
                 texts.REMINDERS_NONE.format(days=days), reply_markup=back_to_panel_kb()
             )
             return
-        stage_names = {1: "через 3 дня", 2: "в день окончания", 3: "просрочена"}
+        stage_names = {
+            1: f"за {days} дн. до конца",
+            2: "в день окончания",
+            3: "просрочена",
+        }
         lines = "\n".join(
-            "• {who} — до {date} ({stage})".format(
+            "• {who} — до {date}, {stage} ({state})".format(
                 who=human_username(
                     {"username": user.get("username"), "tg_id": user.get("tg_id")}
                 ),
                 date=fmt_date(user.get("paid_until"), settings.timezone),
                 stage=stage_names.get(
                     tasks.stage_for(from_iso(user["paid_until"]), utcnow()), "рано"
+                ),
+                state=(
+                    "отправлено"
+                    if tasks.stage_for(from_iso(user["paid_until"]), utcnow())
+                    <= int(user.get("reminder_stage") or 0)
+                    else "уйдёт в ближайшие 10 минут"
                 ),
             )
             for user in users
