@@ -235,3 +235,109 @@ def test_member_card_has_revoke_button_with_confirmation() -> None:
         await app.db.close()
 
     asyncio.run(scenario())
+
+
+def test_grant_command_works_with_bare_id() -> None:
+    """Марина не знает @username — хватает ID из уведомления об оплате."""
+
+    async def scenario() -> None:
+        from bot.handlers import admin as admin_handlers
+        from bot.utils import from_iso, utcnow
+        from tests.test_handlers import FakeMessage, _handler
+
+        app = await make_app()
+        router = admin_handlers.build_router(app)  # type: ignore[arg-type]
+
+        message = FakeMessage("/grant 5593262851", user_id=OWNER_ID)
+        await _handler(router, "message", "cmd_grant")(message)
+
+        answer = message.answers[-1]["text"]
+        assert "Доступ выдан" in answer
+        user = await app.db.get_user(5593262851)
+        assert user["status"] == "active"
+        assert (from_iso(user["paid_until"]) - utcnow()).days >= 29
+        # человеку ушли ссылки в канал и чат
+        assert len(app.bot.invites) == 2
+        texts_to_user = " ".join(app.bot.texts_to(5593262851)).lower()
+        assert "доступ открыт" in texts_to_user
+
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_grant_command_accepts_username_and_days() -> None:
+    async def scenario() -> None:
+        from bot.handlers import admin as admin_handlers
+        from bot.utils import from_iso, utcnow
+        from tests.test_handlers import FakeMessage, _handler
+
+        app = await make_app()
+        await app.db.upsert_user(MARINA_ID, "marina_moii", "Marina")
+        router = admin_handlers.build_router(app)  # type: ignore[arg-type]
+
+        message = FakeMessage("/grant @marina_moii 60", user_id=OWNER_ID)
+        await _handler(router, "message", "cmd_grant")(message)
+
+        assert "Доступ выдан" in message.answers[-1]["text"]
+        user = await app.db.get_user(MARINA_ID)
+        assert (from_iso(user["paid_until"]) - utcnow()).days >= 59
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_grant_command_without_arguments_explains_format() -> None:
+    async def scenario() -> None:
+        from bot.handlers import admin as admin_handlers
+        from tests.test_handlers import FakeMessage, _handler
+
+        app = await make_app()
+        router = admin_handlers.build_router(app)  # type: ignore[arg-type]
+
+        message = FakeMessage("/grant", user_id=OWNER_ID)
+        await _handler(router, "message", "cmd_grant")(message)
+        assert "/grant 5593262851" in message.answers[-1]["text"]
+
+        # по цифровому ID выдаём даже незнакомому: админ знает, что делает
+        unknown = FakeMessage("/grant 999000999", user_id=OWNER_ID)
+        await _handler(router, "message", "cmd_grant")(unknown)
+        assert "Доступ выдан" in unknown.answers[-1]["text"]
+
+        # а вот несуществующий @username — не находим
+        missing = FakeMessage("/grant @net_takogo_cheloveka", user_id=OWNER_ID)
+        await _handler(router, "message", "cmd_grant")(missing)
+        assert "Не нашёл такого участника" in missing.answers[-1]["text"]
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_unknown_payment_message_tells_what_to_do() -> None:
+    """Вместо «выдайте доступ вручную» — конкретные шаги и команда /grant."""
+
+    async def scenario() -> None:
+        app = await make_app()
+
+        await app.payments.handle(
+            {
+                "order_id": "some-foreign-order",
+                "payment_status": "success",
+                "sum": "12.5",
+                "currency": "eur",
+                "customer_phone": "+4915112345678",
+                "customer_email": "kunde@example.com",
+            }
+        )
+
+        text = app.bot.texts_to(111)[-1]
+        assert "непонятно, кому открыть доступ" in text
+        assert "kunde@example.com" in text
+        assert "/grant ID" in text
+        assert "Я оплатил — проверить" in text
+        # технические детали: по ним видно, что именно прислал Prodamus
+        assert "Технические детали" in text
+        assert "some-foreign-order" in text
+        await app.db.close()
+
+    asyncio.run(scenario())

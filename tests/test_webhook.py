@@ -27,8 +27,7 @@ def test_webhook_endpoint() -> None:
         base = f"http://127.0.0.1:{port}"
 
         payload = {
-            "order_id": "prodamus-" + order_id,
-            "order_num": order_id,
+            "order_id": order_id,
             "payment_status": "success",
             "sum": "790",
             "customer_extra": "tg:777",
@@ -40,17 +39,18 @@ def test_webhook_endpoint() -> None:
             async with session.get(f"{base}/health") as response:
                 assert response.status == 200
 
-            # Неверная подпись: 403, доступ не выдаём и предупреждаем админа.
+            # неверная подпись и незнакомый заказ -> отвечаем 200 (чтобы Prodamus
+            # не ретраил), но доступ не выдаём и предупреждаем админа
             async with session.post(
                 base + app.settings.webhook_path,
                 data={**payload, "order_id": "tg999-unknown", "order_num": "tg999-unknown"},
                 headers={"Sign": "deadbeef"},
             ) as response:
-                assert response.status == 403
+                assert response.status == 200
 
             user = await app.db.get_user(777)
             assert user["status"] == "new"
-            assert any("неверная подпись" in text.lower() for text in app.bot.texts_to(111))
+            assert any("подпись не сошлась" in text.lower() for text in app.bot.texts_to(111))
             app.bot.clear()
 
             # верная подпись -> 200 success
@@ -62,7 +62,7 @@ def test_webhook_endpoint() -> None:
                 assert response.status == 200
                 assert (await response.text()).strip() == "success"
 
-            # Успешный ответ даётся после обработки уведомления.
+            # обработка идёт в фоновой задаче — ждём результат
             for _ in range(50):
                 user = await app.db.get_user(777)
                 if user["status"] == "active":

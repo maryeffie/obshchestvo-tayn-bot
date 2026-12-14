@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from aiogram import Dispatcher, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import BotCommand, ErrorEvent, Message
 from aiohttp import web
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -102,6 +102,32 @@ def _group_hint_router(settings) -> Router:
             "Я работаю в личных сообщениях — напишите мне туда, и я всё покажу.\n\n"
             f"👉 {settings.support_contact or 'https://t.me/society_secrets_bot'}"
         )
+
+    @router.message(Command("cleanup"))
+    async def group_cleanup(message: Message) -> None:
+        """Удаляет сообщение бота в группе: ответьте на него командой /cleanup.
+
+        Нужно, когда в чат раньше попало служебное сообщение бота, а удалить его
+        руками не получается (сообщения администраторов в Telegram может удалять
+        только создатель группы).
+        """
+        replied = message.reply_to_message
+        if replied is None or getattr(replied.from_user, "is_bot", False) is not True:
+            await message.reply(
+                "Ответьте этой командой на сообщение бота — я удалю его сам."
+            )
+            return
+        try:
+            await message.bot.delete_message(
+                chat_id=message.chat.id, message_id=replied.message_id
+            )
+        except TelegramAPIError as exc:
+            log.warning("Не удалось удалить сообщение бота: %s", exc)
+            return
+        try:
+            await message.delete()
+        except TelegramAPIError:
+            pass
 
     return router
 

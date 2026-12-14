@@ -19,4 +19,20 @@ class IsAdmin(BaseFilter):
         return bool(user and self.settings.is_admin(user.id))
 
 
-__all__ = ["IsAdmin"]
+class PrivateChat(BaseFilter):
+    """Пропускает только личные сообщения с ботом.
+
+    Иначе бот отвечает в том чате, откуда пришла команда, и его приветствия
+    с кнопками оплаты появляются в общем чате клуба.
+    """
+
+    async def __call__(self, event: TelegramObject, **kwargs) -> bool:
+        chat = getattr(event, "chat", None)
+        if chat is None:
+            message = getattr(event, "message", None)
+            chat = getattr(message, "chat", None)
+        chat_type = getattr(chat, "type", None)
+        return chat_type in (None, "private")
+
+
+__all__ = ["IsAdmin", "PrivateChat"]

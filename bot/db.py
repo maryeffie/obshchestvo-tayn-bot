@@ -25,7 +25,6 @@ CREATE TABLE IF NOT EXISTS users (
     first_name        TEXT,
     status            TEXT NOT NULL DEFAULT 'new',   -- new | active | expired
     paid_until        TEXT,
-    exact_access_end  INTEGER NOT NULL DEFAULT 0,    -- ручная дата без отсрочки автосписания
     last_payment_at   TEXT,
     reminder_sent_for TEXT,                          -- дата paid_until, за которую уже напомнили
     reminder_stage    INTEGER NOT NULL DEFAULT 0,    -- 0 нет / 1 за N дней / 2 в день окончания / 3 после
@@ -35,8 +34,6 @@ CREATE TABLE IF NOT EXISTS users (
     cancelled_at      TEXT,                          -- когда пользователь отменил подписку
     phone             TEXT,
     email             TEXT,
-    phone_verified    INTEGER NOT NULL DEFAULT 0,
-    email_verified    INTEGER NOT NULL DEFAULT 0,
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -51,9 +48,6 @@ CREATE TABLE IF NOT EXISTS orders (
     status       TEXT NOT NULL DEFAULT 'pending',    -- pending | paid | failed | cancelled
     is_recurring INTEGER NOT NULL DEFAULT 0,
     currency     TEXT NOT NULL DEFAULT 'rub',         -- валюта счёта (подписка — только rub)
-    checkout_url TEXT,                                -- точная ссылка на Prodamus
-    checkout_token TEXT,                              -- случайный идентификатор перехода
-    checkout_notified INTEGER NOT NULL DEFAULT 0,
     created_at   TEXT NOT NULL,
     paid_at      TEXT
 );
@@ -71,16 +65,6 @@ CREATE TABLE IF NOT EXISTS payments (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_payments_tg ON payments(tg_id);
-
-CREATE TABLE IF NOT EXISTS admin_access_changes (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    admin_tg_id    INTEGER NOT NULL,
-    tg_id          INTEGER NOT NULL,
-    old_paid_until TEXT,
-    new_paid_until TEXT NOT NULL,
-    old_status     TEXT,
-    created_at     TEXT NOT NULL
-);
 
 CREATE TABLE IF NOT EXISTS counters (
     name  TEXT PRIMARY KEY,
@@ -135,9 +119,6 @@ class Database:
         async with self.conn.execute("PRAGMA table_info(users)") as cur:
             columns = {row[1] for row in await cur.fetchall()}
         additions = {
-            "exact_access_end": "ALTER TABLE users ADD COLUMN exact_access_end INTEGER NOT NULL DEFAULT 0",
-            "phone_verified": "ALTER TABLE users ADD COLUMN phone_verified INTEGER NOT NULL DEFAULT 0",
-            "email_verified": "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0",
             "auto_renew": "ALTER TABLE users ADD COLUMN auto_renew INTEGER NOT NULL DEFAULT 1",
             "cancelled_at": "ALTER TABLE users ADD COLUMN cancelled_at TEXT",
             "reminder_stage": (
@@ -155,16 +136,15 @@ class Database:
             await self.conn.execute(
                 "ALTER TABLE orders ADD COLUMN currency TEXT NOT NULL DEFAULT 'rub'"
             )
-        if "checkout_url" not in order_columns:
-            await self.conn.execute("ALTER TABLE orders ADD COLUMN checkout_url TEXT")
-        if "checkout_token" not in order_columns:
-            await self.conn.execute("ALTER TABLE orders ADD COLUMN checkout_token TEXT")
-        if "checkout_notified" not in order_columns:
-            await self.conn.execute(
-                "ALTER TABLE orders ADD COLUMN checkout_notified INTEGER NOT NULL DEFAULT 0"
-            )
+        # исправление: раньше отключение автосписания (в том числе у всех, кто
+        # платит в валюте) ставило reminder_stage = 99 — напоминания замолкали
+        # навсегда. Возвращаем их в строй, кроме тех, кто сам отменил подписку.
         await self.conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_checkout_token ON orders(checkout_token)"
+            """
+            UPDATE users
+            SET reminder_stage = 0, reminder_sent_for = NULL
+            WHERE reminder_stage = 99 AND cancelled_at IS NULL
+            """
         )
         await self.conn.commit()
 
@@ -260,45 +240,32 @@ class Database:
         return await self.get_user_by_username(query)
 
     async def get_user_by_contact(self, phone: str | None, email: str | None) -> dict | None:
-        """Ищет пользователя по сохранённому контакту.
-
-        Возвращает пользователя только если совпадение однозначно (ровно один
-        аккаунт). При нескольких совпадениях возвращает None — угадывать нельзя.
-        Телефоны сравниваем по цифрам, email — без учёта регистра.
-        """
-        phone_digits = _digits(phone) if phone else ""
-        email_norm = email.strip().lower() if email else ""
-        if not phone_digits and not email_norm:
-            return None
-        users = await self._fetchall(
-            "SELECT * FROM users WHERE phone IS NOT NULL OR email IS NOT NULL"
-        )
-        matches = []
-        for user in users:
-            stored_phone = _digits(user.get("phone") or "")
-            stored_email = (user.get("email") or "").strip().lower()
-            if phone_digits and stored_phone and stored_phone == phone_digits:
-                matches.append(user)
-            elif email_norm and stored_email and stored_email == email_norm:
-                matches.append(user)
-        if len(matches) != 1:
-            return None
-        user = matches[0]
-        verified = (phone_digits and _digits(user.get("phone") or "") == phone_digits and user.get("phone_verified")) or (email_norm and (user.get("email") or "").strip().lower() == email_norm and user.get("email_verified"))
-        return user if verified else None
+        if phone:
+            digits = _digits(phone)
+            if digits:
+                user = await self._fetchone(
+                    "SELECT * FROM users WHERE phone = ? OR phone = ?", (phone, "+" + digits)
+                )
+                if user:
+                    return user
+        if email:
+            user = await self._fetchone(
+                "SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email,)
+            )
+            if user:
+                return user
+        return None
 
     async def save_contacts(self, tg_id: int, phone: str | None, email: str | None) -> None:
         await self._write(
             """
             UPDATE users SET
-                phone_verified = CASE WHEN ? IS NOT NULL AND ? != COALESCE(phone, '') THEN 0 ELSE phone_verified END,
-                email_verified = CASE WHEN ? IS NOT NULL AND ? != COALESCE(email, '') THEN 0 ELSE email_verified END,
                 phone = COALESCE(?, phone),
                 email = COALESCE(?, email),
                 updated_at = ?
             WHERE tg_id = ?
             """,
-            (phone, phone, email, email, phone, email, now_iso(), tg_id),
+            (phone, email, now_iso(), tg_id),
         )
 
     async def activate(
@@ -315,7 +282,6 @@ class Database:
             UPDATE users SET
                 status = 'active',
                 paid_until = ?,
-                exact_access_end = 0,
                 last_payment_at = ?,
                 reminder_sent_for = NULL,
                 reminder_stage = 0,
@@ -331,56 +297,6 @@ class Database:
         assert user is not None
         return user
 
-    async def set_access_until_exact(
-        self, tg_id: int, paid_until, expected: dict | None, admin_tg_id: int
-    ) -> bool:
-        """Устанавливает дату без записи платежа и без изменения автосписания.
-
-        Сверка снимка внутри транзакции не позволяет перезаписать оплату или
-        отзыв доступа, произошедшие после того, как администратор увидел дату.
-        """
-        fields = ("status", "paid_until", "exact_access_end", "last_payment_at", "auto_renew", "cancelled_at", "updated_at")
-        async with self._lock:
-            await self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                async with self.conn.execute("SELECT * FROM users WHERE tg_id = ?", (tg_id,)) as cur:
-                    row = await cur.fetchone()
-                current = dict(row) if row else None
-                if (current is None) != (expected is None) or (
-                    current is not None and expected is not None
-                    and any(current[key] != expected.get(key) for key in fields)
-                ):
-                    await self.conn.rollback()
-                    return False
-                now = now_iso()
-                if current is None:
-                    await self.conn.execute(
-                        """INSERT INTO users (tg_id, status, paid_until, exact_access_end, access_source,
-                           auto_renew, reminder_stage, created_at, updated_at)
-                           VALUES (?, 'active', ?, 1, 'manual', 0, 99, ?, ?)""",
-                        (tg_id, to_iso(paid_until), now, now),
-                    )
-                else:
-                    await self.conn.execute(
-                        """UPDATE users SET status='active', paid_until=?, exact_access_end=1,
-                           reminder_sent_for=NULL,
-                           reminder_stage=CASE WHEN COALESCE(auto_renew, 1)=0 THEN 99 ELSE 0 END,
-                           updated_at=? WHERE tg_id=?""",
-                        (to_iso(paid_until), now, tg_id),
-                    )
-                await self.conn.execute(
-                    """INSERT INTO admin_access_changes
-                       (admin_tg_id, tg_id, old_paid_until, new_paid_until, old_status, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (admin_tg_id, tg_id, current["paid_until"] if current else None,
-                     to_iso(paid_until), current["status"] if current else None, now),
-                )
-                await self.conn.commit()
-                return True
-            except BaseException:
-                await self.conn.rollback()
-                raise
-
     async def set_status(self, tg_id: int, status: str) -> None:
         await self._write(
             "UPDATE users SET status = ?, updated_at = ? WHERE tg_id = ?",
@@ -395,26 +311,31 @@ class Database:
         )
 
     async def set_auto_renew(self, tg_id: int, value: bool, cancelled: bool = False) -> None:
-        """value=False — автосписание отключено (пользователь или админ)."""
+        """value=False — автосписание отключено.
+
+        cancelled=True — человек сам отказался от подписки: тогда напоминаний
+        больше не шлём, а доступ закроется ровно в дату окончания.
+        Простое отключение автосписания (например, оплата в валюте — она всегда
+        разовая) напоминания НЕ выключает: таким участникам они нужнее всего.
+        """
+        now = now_iso()
+        if cancelled:
+            await self._write(
+                """
+                UPDATE users SET
+                    auto_renew = ?,
+                    cancelled_at = ?,
+                    reminder_sent_for = paid_until,
+                    reminder_stage = 99,
+                    updated_at = ?
+                WHERE tg_id = ?
+                """,
+                (int(value), now, now, tg_id),
+            )
+            return
         await self._write(
-            """
-            UPDATE users SET
-                auto_renew = ?,
-                cancelled_at = CASE WHEN ? = 0 THEN ? ELSE cancelled_at END,
-                reminder_sent_for = CASE WHEN ? = 0 THEN paid_until ELSE reminder_sent_for END,
-                reminder_stage = CASE WHEN ? = 0 THEN 99 ELSE reminder_stage END,
-                updated_at = ?
-            WHERE tg_id = ?
-            """,
-            (
-                int(value),
-                int(value),
-                now_iso() if cancelled else None,
-                int(value),
-                int(value),
-                now_iso(),
-                tg_id,
-            ),
+            "UPDATE users SET auto_renew = ?, updated_at = ? WHERE tg_id = ?",
+            (int(value), now, tg_id),
         )
 
     async def mark_reminder_sent(self, tg_id: int, paid_until: str) -> None:
@@ -434,8 +355,7 @@ class Database:
             SELECT * FROM users
             WHERE status = 'active'
               AND paid_until IS NOT NULL
-              AND (COALESCE(auto_renew, 1) = 1 OR
-                   (cancelled_at IS NULL AND COALESCE(last_currency, 'rub') != 'rub'))
+              AND cancelled_at IS NULL
               AND paid_until <= ?
             """,
             (horizon_iso,),
@@ -460,6 +380,15 @@ class Database:
             (cutoff_iso,),
         )
 
+    async def list_chat_records(self) -> list[dict]:
+        """Записи, у которых вместо Telegram ID записан ID чата или канала."""
+        return await self._fetchall(
+            "SELECT * FROM users WHERE tg_id <= 0 ORDER BY created_at DESC"
+        )
+
+    async def delete_user(self, tg_id: int) -> None:
+        await self._write("DELETE FROM users WHERE tg_id = ?", (tg_id,))
+
     async def all_users(self, limit: int = 1000) -> list[dict]:
         return await self._fetchall(
             "SELECT * FROM users ORDER BY created_at DESC LIMIT ?", (limit,)
@@ -475,14 +404,12 @@ class Database:
         promo_code: str | None = None,
         is_recurring: bool = False,
         currency: str = "rub",
-        checkout_url: str | None = None,
-        checkout_token: str | None = None,
     ) -> None:
         await self._write(
             """
             INSERT INTO orders
-                (order_id, tg_id, amount, promo_code, is_recurring, currency, checkout_url, checkout_token, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (order_id, tg_id, amount, promo_code, is_recurring, currency, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order_id,
@@ -491,8 +418,6 @@ class Database:
                 promo_code,
                 int(is_recurring),
                 currency.lower(),
-                checkout_url,
-                checkout_token,
                 now_iso(),
             ),
         )
@@ -523,20 +448,6 @@ class Database:
     async def get_order(self, order_id: str) -> dict | None:
         return await self._fetchone("SELECT * FROM orders WHERE order_id = ?", (order_id,))
 
-    async def get_order_by_checkout_token(self, token: str) -> dict | None:
-        return await self._fetchone("SELECT * FROM orders WHERE checkout_token = ?", (token,))
-
-    async def claim_checkout_notice(self, token: str) -> bool:
-        """Один запрос на сообщение на заказ даже при параллельных переходах."""
-        async with self._lock:
-            cursor = await self.conn.execute(
-                "UPDATE orders SET checkout_notified=1 WHERE checkout_token=? "
-                "AND checkout_notified=0 AND status IN ('pending', 'failed')",
-                (token,),
-            )
-            await self.conn.commit()
-            return cursor.rowcount == 1
-
     async def set_order_status(self, order_id: str, status: str) -> None:
         paid_at = now_iso() if status == "paid" else None
         await self._write(
@@ -546,11 +457,50 @@ class Database:
 
     # ------------------------------------------------------------------ payments
 
+    async def find_unmatched_payment(
+        self, phone: str | None = None, email: str | None = None
+    ) -> dict | None:
+        """Оплата, которую не удалось привязать к участнику (по телефону или почте)."""
+        clauses: list[str] = []
+        params: list[str] = []
+        digits = _digits(phone or "")
+        if digits:
+            clauses.append("raw LIKE ?")
+            params.append(f"%{digits}%")
+        if email:
+            clauses.append("raw LIKE ?")
+            params.append(f"%{email.strip()}%")
+        if not clauses:
+            return None
+        sql = (
+            "SELECT * FROM payments "
+            "WHERE kind = 'paid' AND (tg_id IS NULL OR tg_id = 0) "
+            "AND (" + " OR ".join(clauses) + ") ORDER BY id LIMIT 1"
+        )
+        return await self._fetchone(sql, params)
+
+    async def find_payment_by_order(self, order_id: str) -> dict | None:
+        return await self._fetchone(
+            "SELECT * FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1",
+            (order_id,),
+        )
+
+    async def list_unmatched_payments(self, limit: int = 10) -> list[dict]:
+        """Неразобранные оплаты: деньги пришли, участник не определён."""
+        return await self._fetchall(
+            "SELECT * FROM payments WHERE kind = 'paid' "
+            "AND (tg_id IS NULL OR tg_id = 0) ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+
+    async def attach_payment_to_user(self, payment_id: int, tg_id: int) -> None:
+        await self._write("UPDATE payments SET tg_id = ? WHERE id = ?", (tg_id, payment_id))
+
     async def add_payment(
         self,
         order_id: str | None,
         tg_id: int | None,
-        amount: int | float | None,
+        amount: int | None,
         kind: str,
         is_renewal: bool = False,
         status_text: str | None = None,
@@ -573,64 +523,6 @@ class Database:
             ),
         )
 
-    async def apply_paid_payment(
-        self, *, prodamus_id: str | None, order_id: str | None, tg_id: int,
-        amount: int | float | None, status_text: str, raw: dict, days: int,
-        is_foreign: bool, currency: str | None,
-    ) -> tuple[bool, Any, bool]:
-        """Атомарно проверяет дубликат, продлевает доступ и записывает платёж."""
-        from datetime import timedelta
-        from .utils import from_iso
-
-        async with self._lock:
-            await self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                async with self.conn.execute(
-                    "SELECT 1 FROM payments WHERE order_id = ? AND kind = 'paid' AND tg_id IS NOT NULL LIMIT 1",
-                    (prodamus_id,),
-                ) as cur:
-                    duplicate = bool(prodamus_id and await cur.fetchone())
-                if order_id:
-                    async with self.conn.execute("SELECT status, promo_code FROM orders WHERE order_id = ?", (order_id,)) as cur:
-                        order = await cur.fetchone()
-                    duplicate = duplicate or bool(order and order["status"] == "paid")
-                else:
-                    order = None
-                if duplicate:
-                    await self.conn.rollback()
-                    return False, None, False
-                async with self.conn.execute("SELECT paid_until FROM users WHERE tg_id = ?", (tg_id,)) as cur:
-                    user = await cur.fetchone()
-                if user is None:
-                    raise ValueError("Payment user does not exist")
-                now = utcnow()
-                current_until = from_iso(user["paid_until"])
-                if user["paid_until"] and current_until is None:
-                    raise ValueError("Invalid paid_until; manual investigation required")
-                renewal = bool(current_until and current_until > now)
-                until = (current_until if renewal else now) + timedelta(days=days)
-                await self.conn.execute(
-                    """UPDATE users SET status='active', paid_until=?, last_payment_at=?,
-                    exact_access_end=0, reminder_sent_for=NULL, reminder_stage=0, access_source='prodamus',
-                    auto_renew=?, cancelled_at=NULL, last_currency=COALESCE(?, last_currency),
-                    updated_at=? WHERE tg_id=?""",
-                    (to_iso(until), to_iso(now), 0 if is_foreign else 1,
-                     currency if is_foreign else None, to_iso(now), tg_id),
-                )
-                if order_id:
-                    await self.conn.execute("UPDATE orders SET status='paid', paid_at=? WHERE order_id=?", (to_iso(now), order_id))
-                    if order and order["promo_code"]:
-                        await self.conn.execute("UPDATE promos SET used_count=used_count+1 WHERE code=?", (order["promo_code"],))
-                await self.conn.execute(
-                    "INSERT INTO payments (order_id, tg_id, amount, kind, is_renewal, status_text, raw, created_at) VALUES (?, ?, ?, 'paid', ?, ?, ?, ?)",
-                    (prodamus_id, tg_id, amount, int(renewal), status_text, json.dumps(raw, ensure_ascii=False), to_iso(now)),
-                )
-                await self.conn.commit()
-                return True, until, renewal
-            except BaseException:
-                await self.conn.rollback()
-                raise
-
     async def last_successful_payment(self, tg_id: int) -> dict | None:
         return await self._fetchone(
             """
@@ -639,20 +531,6 @@ class Database:
             """,
             (tg_id,),
         )
-
-    async def has_linked_successful_payment(self, prodamus_order_id: str) -> bool:
-        """Защита от повторной выдачи по повторному webhook Prodamus.
-
-        Проверяем по внутреннему ID Prodamus (webhook order_id) и только
-        привязанные к пользователю платежи: несопоставленный платёж не должен
-        блокировать повторную обработку, если позже пришлёт надёжный ID.
-        """
-        async with self._lock:
-            row = await self._fetchone(
-                "SELECT 1 FROM payments WHERE order_id = ? AND kind = 'paid' AND tg_id IS NOT NULL LIMIT 1",
-                (prodamus_order_id,),
-            )
-            return row is not None
 
     # -------------------------------------------------------------------- promos
 
@@ -714,23 +592,15 @@ class Database:
             "SELECT COUNT(*) AS c FROM users WHERE status = 'active' AND paid_until > ?",
             (now_iso(),),
         )
-        # Одно уведомление может быть повторено и позднее привязано вручную.
-        # Учитываем один платёж Prodamus один раз, включая несопоставленные.
-        payment_totals = """
-            WITH ranked AS (
-                SELECT amount, created_at,
-                    ROW_NUMBER() OVER (PARTITION BY CASE WHEN order_id IS NULL
-                        THEN 'row:' || id ELSE 'payment:' || order_id END ORDER BY id DESC) AS rn,
-                    MIN(created_at) OVER (PARTITION BY CASE WHEN order_id IS NULL
-                        THEN 'row:' || id ELSE 'payment:' || order_id END) AS first_seen
-                FROM payments WHERE kind = 'paid'
-            )
-        """
-        revenue = await self._fetchone(payment_totals +
-            "SELECT COALESCE(SUM(amount), 0) AS s, COUNT(*) AS c FROM ranked WHERE rn=1")
+        revenue = await self._fetchone(
+            "SELECT COALESCE(SUM(amount), 0) AS s, COUNT(*) AS c FROM payments WHERE kind = 'paid'"
+        )
         month_start = to_iso(utcnow().replace(day=1, hour=0, minute=0, second=0))
-        month = await self._fetchone(payment_totals +
-            "SELECT COALESCE(SUM(amount), 0) AS s, COUNT(*) AS c FROM ranked WHERE rn=1 AND first_seen >= ?", (month_start,))
+        month = await self._fetchone(
+            "SELECT COALESCE(SUM(amount), 0) AS s, COUNT(*) AS c FROM payments "
+            "WHERE kind = 'paid' AND created_at >= ?",
+            (month_start,),
+        )
         fresh = await self._fetchone(
             "SELECT COUNT(*) AS c FROM users WHERE created_at >= ?", (month_start,)
         )

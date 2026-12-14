@@ -6,6 +6,8 @@ import logging
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
+
+from ..filters import PrivateChat
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramAPIError
@@ -38,19 +40,23 @@ def build_router(app: App) -> Router:
     router = Router(name="user")
     settings = app.settings
     bot = app.bot
+    app_prodamus = app.prodamus
     db = app.db
     access = app.access
     payments = app.payments
     subscriptions = app.subscriptions
     price_label = fmt_price(settings.price, settings.currency)
 
+    # бот разговаривает только в личных сообщениях: в группе он молчит
+    router.message.filter(PrivateChat())
+    router.callback_query.filter(PrivateChat())
+
     # ------------------------------------------------------------------ утилиты
 
     async def send_paywall(message: Message, tg_id: int, promo_code: str | None = None) -> None:
-        url, amount, order_id, discount = await payments.create_payment_link(
+        url, amount, _order_id, discount = await payments.create_payment_link(
             tg_id, promo_code=promo_code
         )
-        url = await payments.checkout_button_url(order_id, url)
         amount_label = fmt_price(amount, settings.currency)
         if discount and promo_code:
             text = texts.BEFORE_PAYMENT_WITH_PROMO.format(
@@ -65,7 +71,7 @@ def build_router(app: App) -> Router:
             keyboard = paywall_kb(
                 url,
                 amount_label,
-                with_foreign=True,
+                with_foreign=bool(settings.prodamus_foreign_url),
             )
         await message.answer(text, reply_markup=keyboard, disable_web_page_preview=True)
 
@@ -82,12 +88,7 @@ def build_router(app: App) -> Router:
         if is_active(user):
             until = from_iso(user["paid_until"])
             until_label = fmt_date(until, settings.timezone)
-            if user.get("access_source") == "manual" and not user.get("cancelled_at"):
-                renewal_line = texts.RENEWAL_LINE_MANUAL_GRANT.format(date=until_label)
-            elif (not user.get("cancelled_at") and int(user.get("auto_renew", 1)) == 0
-                  and str(user.get("last_currency") or "rub").lower() != "rub"):
-                renewal_line = texts.RENEWAL_LINE_MANUAL.format(date=until_label)
-            elif int(user.get("auto_renew", 1)) == 0:
+            if int(user.get("auto_renew", 1)) == 0:
                 template = (
                     texts.RENEWAL_LINE_OFF if settings.is_recurrent
                     else texts.RENEWAL_LINE_OFF_MANUAL
@@ -119,11 +120,17 @@ def build_router(app: App) -> Router:
         await call.answer()
         if call.message is None or call.from_user is None:
             return
-        await db.upsert_user(
-            call.from_user.id, call.from_user.username, call.from_user.first_name
-        )
+        text = texts.FOREIGN_CHOOSE.format(days=settings.subscription_days)
+        try:
+            # бессрочная ссылка Prodamus: валюта и сумма считаются на её стороне
+            url, _amount, _order_id, _currency = await payments.create_foreign_link(
+                call.from_user.id
+            )
+        except ValueError:
+            await call.message.answer(texts.FOREIGN_UNAVAILABLE)
+            return
         await call.message.answer(
-            texts.FOREIGN_CHOOSE, reply_markup=foreign_pay_kb(), disable_web_page_preview=True
+            text, reply_markup=foreign_pay_kb(url), disable_web_page_preview=True
         )
 
     async def ensure_user(message: Message) -> dict:
@@ -138,6 +145,16 @@ def build_router(app: App) -> Router:
     async def cmd_start(message: Message, state: FSMContext) -> None:
         await state.clear()
         user = await ensure_user(message)
+        # оплата могла прийти без Telegram ID (постоянная ссылка Prodamus):
+        # как только человек объявился в боте — ищем её по телефону/почте
+        claimed_until = await payments.claim_unmatched(user["tg_id"])
+        if claimed_until is not None:
+            await message.answer(
+                texts.PAID_CLAIM_FOUND.format(
+                    date=fmt_date(claimed_until, settings.timezone)
+                )
+            )
+            return
         if is_active(user):
             until = from_iso(user["paid_until"])
             await message.answer(
@@ -155,16 +172,6 @@ def build_router(app: App) -> Router:
         assert message.from_user is not None
         await ensure_user(message)
         await send_status(message, message.from_user.id)
-
-    @router.message(Command("myid"))
-    async def cmd_myid(message: Message) -> None:
-        if message.from_user is None:
-            return
-        await ensure_user(message)
-        await message.answer(
-            f"Ваш Telegram ID: <code>{message.from_user.id}</code>\n"
-            "Передайте его администратору, чтобы он сверил Ваш аккаунт при выдаче доступа."
-        )
 
     @router.message(Command("pay1"))
     async def cmd_pay1(message: Message, state: FSMContext) -> None:
@@ -186,8 +193,15 @@ def build_router(app: App) -> Router:
 
         tg_id = message.from_user.id
         await db.upsert_user(tg_id, message.from_user.username, message.from_user.first_name)
-        url, _amount, order_id, discount = await payments.create_test_payment_link(tg_id)
-        url = await payments.checkout_button_url(order_id, url)
+        discount = max(1, settings.price - 1)
+        order_id = payments.new_order_id(tg_id)
+        await db.create_order(
+            order_id=order_id,
+            tg_id=tg_id,
+            amount=settings.price,
+            is_recurring=settings.is_recurrent,
+        )
+        url = app_prodamus.payment_url(tg_id, order_id, settings.price, discount)
         await message.answer(
             texts.PAY1_LINK.format(
                 price=price_label,
@@ -303,11 +317,21 @@ def build_router(app: App) -> Router:
     async def cb_paid_notify(call: CallbackQuery) -> None:
         if call.from_user is None:
             return
-        await call.answer("Передали администратору ✅", show_alert=False)
         tg_id = call.from_user.id
         user = await db.get_user(tg_id) or await db.upsert_user(
             tg_id, call.from_user.username, call.from_user.first_name
         )
+        claimed_until = await payments.claim_unmatched(tg_id)
+        if claimed_until is not None:
+            await call.answer("Оплата нашлась — доступ открыт ✅", show_alert=True)
+            if call.message is not None:
+                await call.message.answer(
+                    texts.PAID_CLAIM_FOUND.format(
+                        date=fmt_date(claimed_until, settings.timezone)
+                    )
+                )
+            return
+        await call.answer("Передали администратору ✅", show_alert=False)
         text = texts.PAID_CLAIM_ADMIN.format(
             user=human_username(user), tg_id=tg_id, days=settings.subscription_days
         )

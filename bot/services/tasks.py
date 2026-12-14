@@ -38,6 +38,12 @@ class ScheduledTasks:
         self.access = access
         self.payments = payments
 
+    def _grace_days(self, user: dict) -> int:
+        """Сколько дней отсрочки даём: 0 — если человек сам отменил подписку."""
+        if user.get("cancelled_at"):
+            return 0
+        return self.settings.grace_days
+
     async def tick(self) -> dict[str, int]:
         reminded = await self.send_renewal_reminders()
         expired = await self.expire_subscriptions()
@@ -74,27 +80,19 @@ class ScheduledTasks:
             if stage <= int(user.get("reminder_stage") or 0):
                 continue
 
-            grace = timedelta(
-                days=self.settings.grace_days
-                if user.get("auto_renew", 1) and not user.get("exact_access_end", 0)
-                else 0
-            )
+            grace = timedelta(days=self._grace_days(user))
             if now > paid_until + grace:
                 # доступ уже пора закрывать — не шлём «продлите», этим займётся авто-кик
                 await self.db.set_reminder_stage(user["tg_id"], stage, user["paid_until"])
                 continue
 
-            manual = (user.get("access_source") == "manual" or
-                      (not user.get("auto_renew", 1) and
-                       str(user.get("last_currency") or "rub").lower() != "rub"))
-            pay_url, price_label = (None, None) if manual else await self._renewal_url(user["tg_id"])
+            pay_url, price_label = await self._renewal_url(user["tg_id"])
             ok = await self.access.send_reminder(
                 user["tg_id"],
                 paid_until,
                 REMINDER_STAGES[stage - 1],
                 pay_url=pay_url,
                 price_label=price_label,
-                manual=manual,
             )
             # фиксируем факт попытки в любом случае, чтобы не спамить каждые 10 минут
             await self.db.set_reminder_stage(user["tg_id"], stage, user["paid_until"])
@@ -107,9 +105,8 @@ class ScheduledTasks:
         if self.payments is None:
             return None, None
         try:
-            url, amount, order_id, _discount = await self.payments.create_payment_link(tg_id)
-            url = await self.payments.checkout_button_url(order_id, url)
-            return url, fmt_price(amount, self.settings.currency)
+            url, amount, _order_id, currency = await self.payments.create_link_auto(tg_id)
+            return url, fmt_price(amount, currency)
         except Exception:  # noqa: BLE001 — напоминание важнее кнопки
             log.exception("Не удалось создать ссылку на оплату для напоминания")
             return None, None
@@ -124,13 +121,9 @@ class ScheduledTasks:
             paid_until = from_iso(user.get("paid_until"))
             if paid_until is None:
                 continue
-            # Явная дата от администратора действует без отсрочки. Обычная
-            # оплаченная подписка сохраняет отсрочку при ожидаемом автоплатеже.
-            auto_renew = bool(user.get("auto_renew", 1))
-            exact = bool(user.get("exact_access_end", 0))
-            deadline = paid_until + timedelta(
-                days=self.settings.grace_days if auto_renew and not exact else 0
-            )
+            # отсрочка нужна тем, кто платит вручную (в том числе в валюте).
+            # Кто сам отменил подписку — выходит ровно в дату окончания.
+            deadline = paid_until + timedelta(days=self._grace_days(user))
             if deadline > now:
                 continue
             tg_id = int(user["tg_id"])

@@ -49,6 +49,7 @@ class FakeBot:
         self.unbanned: list[tuple[Any, int]] = []
         self.blocked_users: set[int] = set()
         self.member_status = "administrator"  # статус человека в канале и чате
+        self.deleted: list[tuple[int, int]] = []
         self.session = SimpleNamespace(close=self._noop)
 
     async def _noop(self) -> None:
@@ -79,6 +80,10 @@ class FakeBot:
 
     async def unban_chat_member(self, chat_id, user_id, only_if_banned=False, **kwargs):
         self.unbanned.append((chat_id, user_id))
+        return True
+
+    async def delete_message(self, chat_id, message_id):
+        self.deleted.append((chat_id, message_id))
         return True
 
     async def get_chat_member(self, chat_id, user_id):
@@ -169,16 +174,6 @@ class FakeApp:
             tried="tg_user_id",
             remote=self.remote_ok,
         )
-
-
-async def checkout_destination(app: FakeApp, url: str) -> str:
-    """Получаем сохранённую ссылку для проверок параметров платёжной формы."""
-    from urllib.parse import urlsplit
-
-    token = urlsplit(url).path.rsplit("/", 1)[-1]
-    order = await app.db.get_order_by_checkout_token(token)
-    assert order and order["checkout_url"]
-    return order["checkout_url"]
 
 
 async def make_app(**overrides) -> FakeApp:

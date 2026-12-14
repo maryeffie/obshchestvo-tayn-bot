@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import html
+import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta
-from html import escape
-from urllib.parse import urlsplit
 
+from .. import texts
 from ..config import Settings
 from ..db import Database
 from ..prodamus import Notification, ProdamusClient
@@ -15,6 +17,9 @@ from ..utils import fmt_price, from_iso, human_username, utcnow
 from .access import AccessService
 
 log = logging.getLogger(__name__)
+
+# наш номер заказа в любом текстовом поле уведомления: tg123456-abcdef
+_ORDER_IN_TEXT = re.compile(r"tg(\d+)-[0-9a-z]{6,}", re.IGNORECASE)
 
 
 class PaymentProcessor:
@@ -52,49 +57,28 @@ class PaymentProcessor:
                 log.info("Промокод %s отклонён: %s", promo_code, reason)
                 promo_code, discount = None, 0
 
-        return await self._create_dynamic_link(tg_id, discount=discount, promo_code=promo_code)
-
-    async def _create_dynamic_link(
-        self, tg_id: int, *, discount: int = 0, promo_code: str | None = None,
-        one_time: bool = False,
-    ) -> tuple[str, int, str, int]:
-        """Общий механизм для обычной оплаты, /pay1 и динамической зарубежной формы."""
-        discount = max(0, min(discount, self.settings.price))
         amount = self.settings.price - discount
         order_id = self.new_order_id(tg_id)
-        url = self.prodamus.payment_url(
-            tg_id, order_id, self.settings.price, discount,
-            currency="rub" if one_time else None, one_time=one_time,
-        )
         await self.db.create_order(
             order_id=order_id,
             tg_id=tg_id,
             amount=amount,
             promo_code=promo_code,
-            is_recurring=self.settings.is_recurrent and not one_time,
-            currency="foreign" if one_time else "rub",
-            checkout_url=url,
-            checkout_token=uuid.uuid4().hex,
+            is_recurring=self.settings.is_recurrent,
         )
+        url = self.prodamus.payment_url(tg_id, order_id, self.settings.price, discount)
         return url, amount, order_id, discount
-
-    async def create_test_payment_link(self, tg_id: int) -> tuple[str, int, str, int]:
-        """/pay1 проходит тот же путь, что и основная оплата, со скидкой до 1 ₽."""
-        return await self._create_dynamic_link(tg_id, discount=max(0, self.settings.price - 1))
 
     async def create_foreign_link(self, tg_id: int) -> tuple[str, int, str, str]:
         """Разовая оплата для покупателей из других стран.
 
-        По умолчанию отдаём настроенную постоянную ссылку. Опционально
-        создаём разовый динамический заказ на основной форме тем же способом,
-        что и /pay1. Возможность оплаты зарубежной картой и возврат номера заказа
-        на этой форме обязательно проверяются отдельно в кабинете Prodamus.
+        Отдаём бессрочную ссылку Prodamus: сумма пересчитывается в валюту
+        плательщика по курсу банка на день оплаты, поэтому своих цен в валюте
+        мы не держим.
+
+        Подписка с автосписанием в Prodamus возможна только в рублях и только
+        по картам РФ, поэтому для зарубежных платежей — только разовый счёт.
         """
-        if not self.settings.prodamus_foreign_url:
-            raise ValueError("Ссылка для оплаты из-за рубежа не настроена")
-        if self.settings.prodamus_foreign_dynamic:
-            url, amount, order_id, _ = await self._create_dynamic_link(tg_id, one_time=True)
-            return url, amount, order_id, "rub"
         order_id = self.new_order_id(tg_id)
         url = self.prodamus.foreign_payment_url(tg_id, order_id)
         if url is None:
@@ -105,156 +89,134 @@ class PaymentProcessor:
             amount=self.settings.price,
             is_recurring=False,
             currency="foreign",
-            checkout_url=url,
-            checkout_token=uuid.uuid4().hex,
         )
         return url, self.settings.price, order_id, "rub"
 
-    async def checkout_button_url(self, order_id: str, direct_url: str) -> str:
-        """Одно нажатие: переход через сервер бота с уведомлением и редиректом.
-
-        Если публичный HTTPS-адрес не настроен, не ломаем оплату: возвращаем
-        прямую ссылку Prodamus, но при её нажатии уведомления не будет.
-        """
-        base = self.settings.public_base_url or ""
-        try:
-            parsed = urlsplit(base)
-            _port = parsed.port  # проверяем, что порт при наличии корректен
-            valid = (
-                parsed.scheme == "https" and parsed.hostname
-                and parsed.hostname.lower() not in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
-                and not parsed.username and not parsed.password
-                and parsed.path in {"", "/"}
-                and not parsed.query and not parsed.fragment
-            )
-        except ValueError:
-            valid = False
-        if not valid:
-            return direct_url
-        order = await self.db.get_order(order_id)
-        if not order or not order.get("checkout_token"):
-            return direct_url
-        return f"{base.rstrip('/')}/checkout/{order['checkout_token']}"
+    async def create_link_auto(self, tg_id: int) -> tuple[str, int, str, str]:
+        """Ссылка для «Продлить»: та же дорожка, по которой человек платил в прошлый раз."""
+        user = await self.db.get_user(tg_id) or {}
+        currency = str(user.get("last_currency") or "rub").lower()
+        if currency != "rub":
+            try:
+                return await self.create_foreign_link(tg_id)
+            except ValueError:
+                log.warning("Не удалось собрать зарубежную ссылку, отдаю рублёвую")
+        url, amount, order_id, _discount = await self.create_payment_link(tg_id)
+        return url, amount, order_id, "rub"
 
     # ------------------------------------------------------------ обработка вебхука
 
     async def handle(self, data: dict) -> str:
-        """Обрабатывает уведомление Prodamus. Возвращает метку результата для логов.
-
-        Доступ выдаётся только при точном совпадении подтверждённого
-        идентификатора с заказом в БД либо при однозначном совпадении
-        сохранённого контакта с существующим Telegram-аккаунтом.
-        Сопоставление только по сумме/времени запрещено: если надёжного
-        идентификатора нет, доступ не меняется.
-        """
+        """Обрабатывает уведомление Prodamus. Возвращает метку результата для логов."""
         note = self.prodamus.parse(data)
-        # Дубликат по внутреннему ID Prodamus: тот же платёж уже привязан
-        # к пользователю и обработан. Несопоставленные платежи не блокируем —
-        # повтор с надёжным ID должен обработаться.
-        if (
-            note.kind == "paid"
-            and note.prodamus_order_id
-            and await self.db.has_linked_successful_payment(note.prodamus_order_id)
-        ):
-            log.info("Повторное подтверждённое уведомление Prodamus — пропускаем")
-            return "duplicate"
-
-        order = await self._find_order(data, note)
+        order = await self.db.get_order(note.order_id) if note.order_id else None
+        if order is None:
+            # в уведомлении Prodamus order_id — их внутренний номер, наш заказ
+            # приходит в поле order_num
+            for key in ("order_num", "order_id"):
+                candidate = str(data.get(key) or "")
+                if candidate and candidate != note.order_id:
+                    order = await self.db.get_order(candidate)
+                    if order is not None:
+                        break
         order_currency = str((order or {}).get("currency") or "rub").lower()
-        paid_currency = (note.charged_currency or "").lower()
+        paid_currency = (note.currency or "").lower()
         # платёж из-за рубежа: валютный счёт или бессрочная ссылка с конвертацией
         is_foreign = order_currency not in {"rub"} or paid_currency not in {"", "rub"}
-        # Для отображения используем фактически списанную сумму (currency_sum),
-        # а не сумму заказа (sum). 790.00 RUB нельзя показывать как 790 $.
-        if note.charged_amount is not None and paid_currency:
-            display_amount: float = note.charged_amount
-            display_currency = paid_currency
-        elif note.order_sum is not None:
-            display_amount = note.order_sum
-            display_currency = "rub"
-        else:
-            display_amount = note.amount or (order["amount"] if order else self.settings.price)
-            display_currency = "rub"
-        # Сумма из sum — базовая сумма заказа; не подставляем цену тарифа,
-        # если сумма отсутствует: скидки и неполные уведомления возможны.
-        stats_amount = note.order_sum
+        display_currency = paid_currency or (
+            order_currency if order_currency != "foreign" else "rub"
+        )
+        # в статистике всё считаем в рублях: один оплаченный месяц = цена подписки
+        stats_amount = self.settings.price if is_foreign else note.amount
+        await self.db.add_payment(
+            order_id=note.order_id,
+            tg_id=note.tg_id,
+            amount=stats_amount,
+            kind=note.kind,
+            is_renewal=note.is_renewal,
+            status_text=note.status_text,
+            raw=data,
+        )
 
-        tg_id = await self._resolve_user(note, order)
-        if note.kind != "paid" or tg_id is None:
-            await self.db.add_payment(
-                order_id=note.prodamus_order_id, tg_id=tg_id, amount=stats_amount,
-                kind=note.kind, is_renewal=note.is_renewal,
-                status_text=note.status_text, raw=data,
-            )
+        tg_id = await self._resolve_user(note, data)
         if tg_id is None:
-            # Не угадываем пользователя по сумме/времени и не меняем доступ.
-            # В уведомление админу не включаем телефон/email и сырое тело.
-            log.warning("Не удалось определить пользователя из уведомления Prodamus")
+            log.warning(
+                "Не удалось определить пользователя из уведомления (order_id=%s, extra=%s)",
+                note.order_id,
+                data.get("customer_extra"),
+            )
             await self.access.notify_admins(
-                "⚠️ <b>Платёж пришёл, но пользователя не удалось определить.</b>\n\n"
-                f"order_id Prodamus: <code>{escape(str(note.prodamus_order_id or '—'))}</code>\n"
-                f"order_num: <code>{escape(str(note.order_id or '—'))}</code>\n"
-                f"Сумма заказа: {fmt_price(note.order_sum, 'rub') if note.order_sum is not None else '—'}\n"
-                + (
-                    f"Списано: {fmt_price(display_amount, display_currency)}\n"
-                    if note.charged_amount is not None and paid_currency
-                    else ""
+                texts.ADMIN_UNKNOWN_PAYMENT.format(
+                    amount=(
+                        fmt_price(note.amount, note.currency or self.settings.currency)
+                        if note.amount
+                        else "—"
+                    ),
+                    order_id=note.order_id or "—",
+                    phone=note.phone or "—",
+                    email=note.email or "—",
+                    extra=str(data.get("customer_extra") or data.get("customer_note") or "—"),
+                    raw=html.escape(_raw_snippet(data)),
                 )
-                + "\nДоступ не выдан автоматически. Проверьте платёж в кабинете Prodamus "
-                "и выдайте доступ вручную: /admin → «Выдать доступ»."
             )
             return "unknown-user"
 
         user = await self.db.get_user(tg_id)
         if user is None:
-            await self.access.notify_admins(
-                "⚠️ Заказ найден, но пользователь отсутствует в БД. Доступ не изменён; нужна проверка."
-            )
-            return "unknown-user"
+            user = await self.db.upsert_user(tg_id)
 
         if note.kind == "failed":
-            if order is not None:
-                await self.db.set_order_status(order["order_id"], "failed")
+            await self.db.set_order_status(note.order_id, "failed") if order else None
             await self.access.send_failure(tg_id)
-            log.info("Неуспешная оплата у %s", tg_id)
+            log.info("Неуспешная оплата у %s: %s", tg_id, note.status_text)
             return "failed"
 
         if note.kind == "cancelled":
             await self.db.set_auto_renew(tg_id, False, cancelled=True)
-            log.info("Подписка %s завершена/отменена", tg_id)
+            log.info("Подписка %s завершена/отменена: %s", tg_id, note.status_text)
             await self.access.notify_admins(
                 "🔁 <b>Подписка отменена на стороне Prodamus</b>\n\n"
                 f"Пользователь: {human_username(user)}\n"
                 f"ID: <code>{tg_id}</code>\n"
-                "Причина: отписка / завершение подписки\n\n"
+                f"Причина: {note.status_text or 'отписка / завершение подписки'}\n\n"
                 "Автосписание в базе бота выключено, доступ закроется в конце периода."
             )
             return "subscription-cancelled"
 
         if note.kind != "paid":
-            log.info("Информационное уведомление Prodamus")
+            log.info("Информационное уведомление Prodamus: %s", note.status_text)
             return "info"
 
-        # Без стабильного ID платежа невозможно безопасно распознать повтор.
-        if not note.prodamus_order_id:
-            await self.access.notify_admins(
-                "⚠️ Платёж без ID Prodamus: автоматическая выдача невозможна."
-            )
-            return "missing-payment-id"
-
-        applied, paid_until, is_renewal = await self.db.apply_paid_payment(
-            prodamus_id=note.prodamus_order_id,
-            order_id=order["order_id"] if order else None,
-            tg_id=tg_id, amount=stats_amount, status_text=note.status_text, raw=data,
-            days=self.settings.subscription_days, is_foreign=is_foreign,
-            currency=paid_currency or ("foreign" if is_foreign else None),
-        )
-        if not applied:
+        # --- успешная оплата -------------------------------------------------
+        if order is not None and order["status"] == "paid":
+            log.info("Повторный вебхук по заказу %s — пропускаем", note.order_id)
             return "duplicate"
+
         if note.phone or note.email:
-            # Контакты не считаются подтверждёнными автоматически.
             await self.db.save_contacts(tg_id, note.phone, note.email)
 
+        now = utcnow()
+        current_until = from_iso(user.get("paid_until"))
+        is_active = user.get("status") == "active" and current_until and current_until > now
+        is_renewal = bool(is_active)
+
+        if is_active:
+            base = max(current_until, now)
+            paid_until = base + timedelta(days=self.settings.subscription_days)
+        else:
+            paid_until = now + timedelta(days=self.settings.subscription_days)
+
+        await self.db.activate(tg_id, paid_until, source="prodamus", paid_at=now)
+        if is_foreign:
+            # оплата из-за рубежа — разовая: автопродления нет, продление вручную
+            await self.db.set_auto_renew(tg_id, False)
+            await self.db.set_last_currency(tg_id, display_currency)
+        if order is not None:
+            await self.db.set_order_status(order["order_id"], "paid")
+            if order.get("promo_code"):
+                await self.db.use_promo(order["promo_code"])
+
+        paid_amount = note.amount or (order["amount"] if order else self.settings.price)
         if is_renewal:
             await self.access.send_renewed(tg_id, paid_until)
         else:
@@ -262,7 +224,7 @@ class PaymentProcessor:
 
         await self.access.notify_payment(
             tg_id,
-            display_amount,
+            paid_amount,
             currency=display_currency,
             renewal=is_renewal,
             promo_code=(order or {}).get("promo_code"),
@@ -271,7 +233,7 @@ class PaymentProcessor:
         log.info(
             "Оплата засчитана: tg_id=%s, %s, продление=%s, доступ до %s",
             tg_id,
-            fmt_price(display_amount, display_currency),
+            fmt_price(paid_amount, display_currency),
             is_renewal,
             paid_until.isoformat(),
         )
@@ -279,34 +241,68 @@ class PaymentProcessor:
 
     # ------------------------------------------------------------------ помощники
 
-    async def _find_order(self, data: dict, note: Notification) -> dict | None:
-        # Только order_num — номер магазина; order_id принадлежит Prodamus.
-        if note.order_id and note.extra_order_id and note.order_id != note.extra_order_id:
-            return None
-        order_id = note.order_id or note.extra_order_id
-        if order_id:
-            return await self.db.get_order(order_id)
-        if note.tg_id:
-            # Telegram ID может указывать на несколько заказов: не выбираем
-            # последний и не используем сумму или время для выбора.
-            rows = await self.db._fetchall(
-                "SELECT * FROM orders WHERE tg_id = ? AND status = 'pending' LIMIT 2",
-                (note.tg_id,),
-            )
-            return rows[0] if len(rows) == 1 else None
-        return None
+    async def claim_unmatched(self, tg_id: int) -> datetime | None:
+        """Ищет оплату, которая пришла без Telegram ID, и сама открывает доступ.
 
-    async def _resolve_user(
-        self, note: Notification, order: dict | None = None
-    ) -> int | None:
-        if order is not None:
-            if note.tg_id and note.tg_id != int(order["tg_id"]):
-                return None
-            return int(order["tg_id"])
-        # Если указан неизвестный номер заказа или Telegram ID, не подменяем
-        # его контактом: конфликт требует проверки оператором.
-        if note.order_id or note.extra_order_id or note.tg_id:
+        Нужна для платежей «не по кнопке» (постоянная ссылка Prodamus, оплата
+        с другого устройства): Prodamus не передаёт Telegram ID, но передаёт
+        телефон и почту. Как только человек объявляется в боте — доступ
+        открывается сам, без кнопок админа.
+        """
+        user = await self.db.get_user(tg_id)
+        if user is None:
             return None
+        payment = await self.db.find_unmatched_payment(user.get("phone"), user.get("email"))
+        if payment is None:
+            return None
+        await self.db.attach_payment_to_user(int(payment["id"]), tg_id)
+        days = self.settings.subscription_days
+        now = utcnow()
+        current_until = from_iso(user.get("paid_until"))
+        base = current_until if current_until and current_until > now else now
+        paid_until = base + timedelta(days=days)
+        await self.db.activate(tg_id, paid_until, source="prodamus", paid_at=now)
+        await self.access.send_access(tg_id, paid_until=paid_until)
+        log.info(
+            "Оплата %s сопоставлена с участником %s по контактам — доступ выдан",
+            payment.get("order_id"),
+            tg_id,
+        )
+        await self.access.notify_admins(
+            "✅ <b>Оплата сопоставлена автоматически</b>\n\n"
+            f"Участник: {human_username(user)}\n"
+            f"ID: <code>{tg_id}</code>\n"
+            f"Заказ Prodamus: <code>{payment.get('order_id')}</code>\n"
+            f"Доступ открыт до: {paid_until.strftime('%d.%m.%Y')}"
+        )
+        return paid_until
+
+    async def _resolve_user(self, note: Notification, data: dict | None = None) -> int | None:
+        """Ищем tg_id: заказ -> customer_extra -> телефон/почта -> любой наш ID в теле."""
+        if note.order_id:
+            order = await self.db.get_order(note.order_id)
+            if order:
+                return int(order["tg_id"])
+        # автопродление Prodamus приходит с новым order_id, но может нести
+        # parent_order_id или наш номер заказа в другом поле
+        for key in ("parent_order_id", "order_num"):
+            candidate = str((data or {}).get(key) or "")
+            if candidate:
+                order = await self.db.get_order(candidate)
+                if order:
+                    return int(order["tg_id"])
+        if data:
+            for value in data.values():
+                if not isinstance(value, str):
+                    continue
+                match = _ORDER_IN_TEXT.search(value)
+                if match:
+                    order = await self.db.get_order(value)
+                    if order:
+                        return int(order["tg_id"])
+                    return int(match.group(1))
+        if note.tg_id:
+            return int(note.tg_id)
         if note.phone or note.email:
             user = await self.db.get_user_by_contact(note.phone, note.email)
             if user:
@@ -327,6 +323,15 @@ class PaymentProcessor:
         await self.db.activate(tg_id, paid_until, source="manual", paid_at=now)
         ok, error = await self.access.send_access(tg_id, manual=True, paid_until=paid_until)
         return ok, paid_until, error
+
+
+def _raw_snippet(data: dict, limit: int = 400) -> str:
+    """Первые символы уведомления — чтобы понять, что именно прислал Prodamus."""
+    try:
+        text = json.dumps(data, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001
+        text = str(data)
+    return text[:limit]
 
 
 __all__ = ["PaymentProcessor"]

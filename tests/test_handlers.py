@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from bot.handlers import admin as admin_handlers
 from bot.handlers import user as user_handlers
 
-from .helpers import ButtonTexts, buttons_of, checkout_destination, make_app
+from .helpers import ButtonTexts, buttons_of, make_app
 
 
 class FakeMessage:
@@ -20,6 +20,10 @@ class FakeMessage:
         self.answers: list[dict] = []
 
     async def answer(self, text, reply_markup=None, **kwargs):
+        self.answers.append({"text": text, "keyboard": reply_markup})
+        return self
+
+    async def edit_text(self, text, reply_markup=None, **kwargs):
         self.answers.append({"text": text, "keyboard": reply_markup})
         return self
 
@@ -108,10 +112,8 @@ def test_start_and_join_flow() -> None:
         assert "Остался всего один шаг!" in paywall["text"]
         assert "Оплатить в рублях 790 ₽" in _buttons(paywall["keyboard"])
         url_button = paywall["keyboard"].inline_keyboard[0][0]
-        assert url_button.url.startswith("https://bot.example.com/checkout/")
-        destination = await checkout_destination(app, url_button.url)
-        assert destination.startswith("https://demo.payform.ru/?")
-        assert "subscription=4242" in destination
+        assert url_button.url.startswith("https://demo.payform.ru/?")
+        assert "subscription=4242" in url_button.url
 
         await app.db.close()
 
@@ -133,7 +135,6 @@ def test_promo_entry_recalculates_price() -> None:
         assert "скидка 20%" in paywall["text"]
         assert "Оплатить в рублях 632 ₽" in _buttons(paywall["keyboard"])
         assert "Убрать промокод" in _buttons(paywall["keyboard"])
-        assert "Оплатить в другой валюте" in _buttons(paywall["keyboard"])
 
         await app.db.close()
 

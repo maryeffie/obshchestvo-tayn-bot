@@ -138,7 +138,17 @@ class AccessService:
             else:
                 text = texts.PAYMENT_SUCCESS + texts.PAYMENT_SUCCESS_NOTE
 
-        return await self._safe_send(tg_id, text, keyboard)
+        ok, error = await self._safe_send(tg_id, text, keyboard)
+        if not ok:
+            # оплата засчитана, но человек не получил ссылки — это критично
+            await self.notify_admins(
+                "⚠️ <b>Доступ открыт, но ссылки не доставлены</b>\n\n"
+                f"ID участника: <code>{tg_id}</code>\n"
+                f"Причина: {error}\n\n"
+                "Обычно это значит, что человек заблокировал бота или удалил чат. "
+                "Напишите ему сами и попросите разблокировать / нажать /start."
+            )
+        return ok, error
 
     async def send_renewed(self, tg_id: int, paid_until: datetime) -> tuple[bool, str | None]:
         text = texts.PAYMENT_RENEWED.format(
@@ -154,7 +164,6 @@ class AccessService:
         stage: str = "soon",
         pay_url: str | None = None,
         price_label: str | None = None,
-        manual: bool = False,
     ) -> bool:
         """stage: soon — за N дней, today — в день окончания, late — на следующий день.
 
@@ -164,9 +173,7 @@ class AccessService:
         from ..keyboards import renew_kb, renew_url_kb
 
         price = price_label or fmt_price(self.settings.price, self.settings.currency)
-        if manual:
-            text = texts.RENEWAL_MANUAL
-        elif stage == "today":
+        if stage == "today":
             text = texts.RENEWAL_TODAY.format(price=price)
         elif stage == "late":
             deadline = paid_until + timedelta(days=self.settings.grace_days)
@@ -246,7 +253,7 @@ class AccessService:
     async def notify_payment(
         self,
         tg_id: int,
-        amount: int | float,
+        amount: int,
         *,
         renewal: bool = False,
         promo_code: str | None = None,
@@ -280,6 +287,12 @@ class AccessService:
         text: str,
         keyboard: InlineKeyboardMarkup | None = None,
     ) -> tuple[bool, str | None]:
+        if tg_id <= 0:
+            # личный Telegram ID всегда положительный; отрицательный — это чат
+            # или канал. Раньше такая запись в базе приводила к тому, что бот
+            # писал приветствия прямо в общий чат клуба.
+            log.error("Попытка отправить личное сообщение в чат %s — пропущено", tg_id)
+            return False, "это чат, а не человек"
         try:
             await self.bot.send_message(
                 chat_id=tg_id, text=text, reply_markup=keyboard, disable_web_page_preview=True
