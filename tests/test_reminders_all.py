@@ -180,3 +180,70 @@ def test_admin_is_warned_when_reminder_cannot_be_delivered() -> None:
         await app.db.close()
 
     asyncio.run(scenario())
+
+
+def test_reminder_offers_rubles_and_currency() -> None:
+    """В напоминании — два пути: рубли ссылкой, валюта через «напишите нам»."""
+
+    async def scenario() -> None:
+        from tests.helpers import buttons_of
+
+        app = await make_app()
+        await _user_with_period(app, 820, 2)
+        await app.db.set_last_currency(820, "eur")  # платил в валюте
+
+        await app.tasks.tick()
+
+        message = app.bot.last_to(820)
+        assert message is not None
+        keyboard = message["keyboard"]
+        assert keyboard is not None
+        assert "Продлить в рублях" in buttons_of(keyboard)
+        assert "Оплатить в другой валюте" in buttons_of(keyboard)
+
+        # рублёвая кнопка — прямая ссылка на подписку Prodamus
+        rub_button = keyboard.inline_keyboard[0][0]
+        assert rub_button.url and "order_id=tg820-" in rub_button.url
+        # ни одной бессрочной валютной ссылки
+        assert not any(
+            "g7d0lTx" in (getattr(b, "url", "") or "")
+            for row in keyboard.inline_keyboard
+            for b in row
+        )
+        # валюта — кнопка-сценарий, а не ссылка
+        currency_button = keyboard.inline_keyboard[1][0]
+        assert currency_button.callback_data == "cur:menu"
+
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_reminder_for_ruble_payer_still_has_direct_payment_link() -> None:
+    async def scenario() -> None:
+        app = await make_app()
+        await _user_with_period(app, 821, 2)
+
+        await app.tasks.tick()
+
+        keyboard = app.bot.last_to(821)["keyboard"]
+        urls = [
+            getattr(button, "url", None)
+            for row in keyboard.inline_keyboard
+            for button in row
+        ]
+        assert any(urls), "рублевому плательщику даём прямую ссылку на оплату"
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_currency_screen_has_paid_button() -> None:
+    async def scenario() -> None:
+        from bot.keyboards import foreign_request_kb
+        from tests.helpers import buttons_of
+
+        keyboard = foreign_request_kb("https://t.me/m/gavHrzZfNjFk")
+        assert "Я оплатил — проверить" in buttons_of(keyboard)
+
+    asyncio.run(scenario())

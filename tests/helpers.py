@@ -140,6 +140,7 @@ def make_settings(**overrides) -> Settings:
         db_path=":memory:",
         timezone=__import__("zoneinfo").ZoneInfo("Europe/Moscow"),
         support_contact="@marina",
+        support_url="https://t.me/m/gavHrzZfNjFk",
         log_level="CRITICAL",
     )
     base.update(overrides)

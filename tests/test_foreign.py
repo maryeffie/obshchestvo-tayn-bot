@@ -16,7 +16,9 @@ def _params(url: str) -> dict[str, str]:
     return {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
 
 
-def test_paywall_offers_other_currency_with_universal_link() -> None:
+def test_currency_screen_asks_to_write_for_personal_link() -> None:
+    """По валюте не даём общую ссылку — присылаем персональную в Telegram."""
+
     async def scenario() -> None:
         app = await make_app()
         await app.db.upsert_user(801, "anna", "Анна")
@@ -32,24 +34,28 @@ def test_paywall_offers_other_currency_with_universal_link() -> None:
         assert "Оплатить в рублях 790 ₽" in buttons_of(paywall["keyboard"])
         assert "Оплатить в другой валюте" in buttons_of(paywall["keyboard"])
 
-        # 2. кнопка ведёт на бессрочную ссылку Prodamus
+        # 2. экран валюты: договорной текст и кнопка «Получить ссылку на оплату»
         call = FakeCallback("cur:menu", FakeMessage(user_id=801), user_id=801)
         await _handler(router, "callback_query", "cb_currency_menu")(call)
         sent = call.message.answers[-1]
-        assert "Тайны не знают границ" in sent["text"]
-        url_button = sent["keyboard"].inline_keyboard[0][0]
-        assert url_button.url.startswith("https://payform.ru/g7d0lTx/?")
-        params = _params(url_button.url)
-        assert params["customer_extra"] == "tg:801"      # по нему найдём человека
-        assert params["order_id"].startswith("tg801-")
-        assert "subscription" not in params              # разовый платёж, без автосписания
-        # после оплаты Prodamus возвращает человека в чат с ботом
-        assert params["urlReturn"] == "https://t.me/society_secrets_bot"
-        # подпись не передаём: на бессрочной ссылке Prodamus её не принимает
-        assert "signature" not in params
+        assert sent["text"].startswith("<b>Тайны не знают границ!</b>")
+        assert "совсем не проблема" in sent["text"]
+        assert "напишите нам в Telegram" in sent["text"]
+        assert "До встречи по ту сторону тайн!" in sent["text"]
 
-        # 3. со страницы валюты можно вернуться к выбору способа оплаты
-        assert "Назад" in buttons_of(sent["keyboard"])
+        keyboard = sent["keyboard"]
+        assert "Получить ссылку на оплату" in buttons_of(keyboard)
+        link_button = keyboard.inline_keyboard[0][0]
+        assert link_button.url == "https://t.me/m/gavHrzZfNjFk"
+        # общей бессрочной ссылки Prodamus здесь больше нет
+        assert not any(
+            "payform.ru" in (getattr(b, "url", "") or "")
+            for row in keyboard.inline_keyboard
+            for b in row
+        )
+        # после персональной ссылки человек может нажать «Я оплатил»
+        assert "Я оплатил — проверить" in buttons_of(keyboard)
+        assert "Назад" in buttons_of(keyboard)
 
         await app.db.close()
 

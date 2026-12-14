@@ -18,7 +18,7 @@ from ..app import App
 from ..keyboards import (
     cancel_confirm_kb,
     pay_url_kb,
-    foreign_pay_kb,
+    foreign_request_kb,
     member_kb,
     paywall_kb,
     paywall_kb_with_promo_reset,
@@ -120,17 +120,11 @@ def build_router(app: App) -> Router:
         await call.answer()
         if call.message is None or call.from_user is None:
             return
-        text = texts.FOREIGN_CHOOSE.format(days=settings.subscription_days)
-        try:
-            # бессрочная ссылка Prodamus: валюта и сумма считаются на её стороне
-            url, _amount, _order_id, _currency = await payments.create_foreign_link(
-                call.from_user.id
-            )
-        except ValueError:
-            await call.message.answer(texts.FOREIGN_UNAVAILABLE)
-            return
+        # по договорённости с Мариной: персональную валютную ссылку присылаем
+        # в Telegram вручную — тогда бот точно знает, кому открывать доступ
         await call.message.answer(
-            text, reply_markup=foreign_pay_kb(url), disable_web_page_preview=True
+            texts.FOREIGN_CHOOSE,
+            reply_markup=foreign_request_kb(settings.support_url),
         )
 
     async def ensure_user(message: Message) -> dict:

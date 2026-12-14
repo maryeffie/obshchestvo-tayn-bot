@@ -110,12 +110,18 @@ class ScheduledTasks:
         return sent
 
     async def _renewal_url(self, tg_id: int) -> tuple[str | None, str | None]:
-        """Ссылка и цена для кнопки в напоминании (если сервис оплат доступен)."""
+        """Ссылка и цена для кнопки в напоминании (если сервис оплат доступен).
+
+        Всегда даём рублёвую ссылку на подписку, а рядом — кнопку «оплатить в
+        другой валюте»: она показывает текст «напишите нам, пришлём персональную
+        ссылку». Бессрочную валютную ссылку в напоминании не подставляем.
+        """
         if self.payments is None:
             return None, None
         try:
-            url, amount, _order_id, currency = await self.payments.create_link_auto(tg_id)
-            return url, fmt_price(amount, currency)
+            # всегда рублёвая ссылка на подписку: валютную присылаем вручную
+            url, amount, _order_id, _discount = await self.payments.create_payment_link(tg_id)
+            return url, fmt_price(amount, "rub")
         except Exception:  # noqa: BLE001 — напоминание важнее кнопки
             log.exception("Не удалось создать ссылку на оплату для напоминания")
             return None, None

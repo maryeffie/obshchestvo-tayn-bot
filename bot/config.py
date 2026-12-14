@@ -140,6 +140,7 @@ class Settings:
     db_path: str
     timezone: ZoneInfo
     support_contact: str | None
+    support_url: str
     log_level: str
     # администраторы, добавленные прямо в боте (кнопка «👥 Администраторы»)
     extra_admin_ids: set[int] = field(default_factory=set)
@@ -207,6 +208,7 @@ def load_settings() -> Settings:
         db_path=_raw("DB_PATH", "data/club.db"),
         timezone=ZoneInfo(_raw("TZ", "Europe/Moscow")),
         support_contact=_raw("SUPPORT_CONTACT"),
+        support_url=_raw("SUPPORT_URL", "https://t.me/m/gavHrzZfNjFk"),
         log_level=(_raw("LOG_LEVEL", "INFO") or "INFO").upper(),
     )
 

@@ -47,9 +47,11 @@ def pay_url_kb(pay_url: str, label: str = "Перейти к оплате") -> I
     return _kb([InlineKeyboardButton(text=f"💳 {label}", url=pay_url)])
 
 
-def foreign_pay_kb(pay_url: str) -> InlineKeyboardMarkup:
+def foreign_request_kb(support_url: str) -> InlineKeyboardMarkup:
+    """Оплата в валюте: персональную ссылку присылаем в Telegram вручную."""
     return _kb(
-        [InlineKeyboardButton(text="💳 Перейти к оплате", url=pay_url)],
+        [InlineKeyboardButton(text="Получить ссылку на оплату", url=support_url)],
+        [InlineKeyboardButton(text="✅ Я оплатил — проверить", callback_data="paid:notify")],
         [
             InlineKeyboardButton(text="↩️ Назад", callback_data="join"),
             InlineKeyboardButton(text="📅 Моя подписка", callback_data="status"),
@@ -111,9 +113,14 @@ def retry_kb() -> InlineKeyboardMarkup:
 
 
 def renew_url_kb(pay_url: str, price_label: str) -> InlineKeyboardMarkup:
-    """Продление в один клик: кнопка сразу ведёт на страницу оплаты."""
+    """Продление с выбором способа: рубли — сразу оплата, валюта — «напишите нам»."""
     return _kb(
-        [InlineKeyboardButton(text="💳 Продлить подписку", url=pay_url)],
+        [InlineKeyboardButton(text=f"💳 Продлить в рублях {price_label}", url=pay_url)],
+        [
+            InlineKeyboardButton(
+                text="🌍 Оплатить в другой валюте", callback_data="cur:menu"
+            )
+        ],
         [InlineKeyboardButton(text="📅 Моя подписка", callback_data="status")],
     )
 
