@@ -66,7 +66,14 @@ class ScheduledTasks:
                 stage = index
         return stage
 
-    async def send_renewal_reminders(self) -> int:
+    async def send_renewal_reminders(self, force: bool = False) -> int:
+        """Разослать напоминания.
+
+        force=True — повторно всем, даже если этой стадии уже напоминали.
+
+        Нужно, когда текст или кнопки напоминания изменились и надо, чтобы
+        участники получили новое сообщение, а не старое.
+        """
         horizon = to_iso(utcnow() + timedelta(days=self.settings.reminder_days_before))
         users = await self.db.users_for_reminder(horizon)
         sent = 0
@@ -77,7 +84,9 @@ class ScheduledTasks:
                 continue
 
             stage = self.stage_for(paid_until, now)
-            if stage <= int(user.get("reminder_stage") or 0):
+            if stage <= int(user.get("reminder_stage") or 0) and not force:
+                continue
+            if stage <= 0:
                 continue
 
             grace = timedelta(days=self._grace_days(user))

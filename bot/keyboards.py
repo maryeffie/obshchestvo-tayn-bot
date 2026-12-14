@@ -156,6 +156,11 @@ def admin_kb() -> InlineKeyboardMarkup:
                 text="🔁 Отменить автосписание", callback_data="adm:cancel_sub"
             )
         ],
+        [
+            InlineKeyboardButton(
+                text="🔔 Разослать напоминания заново", callback_data="adm:remindall"
+            )
+        ],
         [InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:panel")],
     )
 
@@ -207,6 +212,18 @@ def user_card_kb(tg_id: int) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(
                 text="🚫 Забрать доступ", callback_data=f"adm:revoke_ask:{tg_id}"
+            )
+        ],
+        [InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="adm:panel")],
+    )
+
+
+def remind_all_kb(count: int) -> InlineKeyboardMarkup:
+    """Подтверждение массовой рассылки напоминаний."""
+    return _kb(
+        [
+            InlineKeyboardButton(
+                text=f"✅ Да, разослать заново ({count})", callback_data="adm:remindall:yes"
             )
         ],
         [InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="adm:panel")],

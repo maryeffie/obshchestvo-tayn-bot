@@ -26,6 +26,7 @@ from ..keyboards import (
     revoke_confirm_kb,
     user_card_kb,
     back_to_panel_kb,
+    remind_all_kb,
     cancel_kb,
     promos_kb,
 )
@@ -416,6 +417,68 @@ def build_router(app: App) -> Router:
                 ),
                 reply_markup=back_to_panel_kb(),
             )
+
+    async def _remind_all_targets() -> list[dict]:
+        """Кому вообще есть что напоминать в ближайшие N дней."""
+        return await db.users_for_reminder(
+            to_iso(utcnow() + timedelta(days=settings.reminder_days_before))
+        )
+
+    @router.message(Command("remindall"), is_admin)
+    async def cmd_remind_all(message: Message) -> None:
+        """Разослать напоминания заново всем — после смены текста или кнопок."""
+        days = settings.reminder_days_before
+        users = await _remind_all_targets()
+        if not users:
+            await message.answer(
+                texts.REMIND_ALL_EMPTY.format(days=days), reply_markup=back_to_panel_kb()
+            )
+            return
+        await message.answer(
+            texts.REMIND_ALL_CONFIRM.format(count=len(users)),
+            reply_markup=remind_all_kb(len(users)),
+        )
+
+    @router.callback_query(F.data == "adm:remindall", is_admin)
+    async def cb_remind_all_ask(call: CallbackQuery) -> None:
+        await call.answer()
+        days = settings.reminder_days_before
+        users = await _remind_all_targets()
+        if call.message is None:
+            return
+        if not users:
+            await call.message.edit_text(
+                texts.REMIND_ALL_EMPTY.format(days=days), reply_markup=back_to_panel_kb()
+            )
+            return
+        await call.message.edit_text(
+            texts.REMIND_ALL_CONFIRM.format(count=len(users)),
+            reply_markup=remind_all_kb(len(users)),
+        )
+
+    @router.callback_query(F.data == "adm:remindall:yes", is_admin)
+    async def cb_remind_all_yes(call: CallbackQuery) -> None:
+        await call.answer("Рассылаю…")
+        days = settings.reminder_days_before
+        users = await _remind_all_targets()
+        if call.message is None:
+            return
+        if not users:
+            await call.message.edit_text(
+                texts.REMIND_ALL_EMPTY.format(days=days), reply_markup=back_to_panel_kb()
+            )
+            return
+        # force=True — шлём даже тем, кому эта стадия уже приходила
+        sent = await tasks.send_renewal_reminders(force=True)
+        failed = max(len(users) - sent, 0)
+        await call.message.edit_text(
+            texts.REMIND_ALL_DONE.format(
+                sent=sent,
+                days=days,
+                failed=texts.REMIND_ALL_FAILED_NOTE.format(count=failed) if failed else "",
+            ),
+            reply_markup=back_to_panel_kb(),
+        )
 
     @router.message(Command("raw"), is_admin)
     async def cmd_raw(message: Message) -> None:

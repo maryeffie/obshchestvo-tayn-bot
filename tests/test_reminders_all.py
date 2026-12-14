@@ -247,3 +247,94 @@ def test_currency_screen_has_paid_button() -> None:
         assert "Я оплатил — проверить" in buttons_of(keyboard)
 
     asyncio.run(scenario())
+
+
+def test_force_resend_repeats_reminder_with_new_buttons() -> None:
+    """После смены текста/кнопок напоминание можно разослать заново всем."""
+
+    async def scenario() -> None:
+        app = await make_app()
+        await _user_with_period(app, 830, 2)
+        await _user_with_period(app, 831, 2, no_auto_renew=True)
+
+        first = await app.tasks.send_renewal_reminders()
+        assert first == 2
+        # второй обычный проход — тишина, повторов нет
+        assert await app.tasks.send_renewal_reminders() == 0
+        before = len(app.bot.sent)
+
+        # принудительная рассылка — уходит ещё раз, даже «уже напомненным»
+        again = await app.tasks.send_renewal_reminders(force=True)
+        assert again == 2
+        assert len(app.bot.sent) == before + 2
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_force_resend_skips_people_whose_period_already_closed() -> None:
+    """Кому доступ уже пора закрывать — не уговариваем продлить."""
+
+    async def scenario() -> None:
+        app = await make_app()
+        await _user_with_period(app, 832, -10)
+
+        assert await app.tasks.send_renewal_reminders(force=True) == 0
+        assert app.bot.last_to(832) is None
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_admin_can_resend_all_reminders_from_panel() -> None:
+    async def scenario() -> None:
+        from bot.handlers import admin as admin_handlers
+        from tests.helpers import buttons_of
+        from tests.test_handlers import FakeCallback, FakeMessage, _handler
+
+        app = await make_app()
+        await _user_with_period(app, 833, 2)
+        await _user_with_period(app, 834, 2, no_auto_renew=True)
+        await app.tasks.tick()  # обоим уже напомнили
+
+        router = admin_handlers.build_router(app)  # type: ignore[arg-type]
+
+        # 1. команда показывает подтверждение с количеством получателей
+        ask = FakeMessage("/remindall", user_id=111)
+        await _handler(router, "message", "cmd_remind_all")(ask)
+        assert "2" in ask.answers[-1]["text"]
+        assert "Разослать?" in ask.answers[-1]["text"]
+
+        # 2. кнопка панели тоже спрашивает
+        panel = FakeMessage("", user_id=111)
+        call = FakeCallback("adm:remindall", panel, user_id=111)
+        await _handler(router, "callback_query", "cb_remind_all_ask")(call)
+        assert "Разослать?" in panel.answers[-1]["text"]
+        assert "разослать заново (2)" in buttons_of(panel.answers[-1]["keyboard"])
+
+        # 3. подтверждение — рассылка уходит повторно
+        sent_before = len(app.bot.sent)
+        confirm = FakeMessage("", user_id=111)
+        yes = FakeCallback("adm:remindall:yes", confirm, user_id=111)
+        await _handler(router, "callback_query", "cb_remind_all_yes")(yes)
+        assert len(app.bot.sent) == sent_before + 2
+        assert "Разослано: 2" in confirm.answers[-1]["text"]
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_resend_all_reports_when_nobody_to_remind() -> None:
+    async def scenario() -> None:
+        from bot.handlers import admin as admin_handlers
+        from tests.test_handlers import FakeMessage, _handler
+
+        app = await make_app()
+        router = admin_handlers.build_router(app)  # type: ignore[arg-type]
+
+        empty = FakeMessage("/remindall", user_id=111)
+        await _handler(router, "message", "cmd_remind_all")(empty)
+        assert "Рассылать нечего" in empty.answers[-1]["text"]
+        await app.db.close()
+
+    asyncio.run(scenario())
