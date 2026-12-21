@@ -72,6 +72,7 @@ class SubscriptionService:
                 active=False,
                 as_manager=as_manager,
                 tg_user_id=tg_id,
+                profile=user.get("prodamus_profile_id"),
                 phone=user.get("phone"),
                 email=user.get("email"),
             )

@@ -14,7 +14,8 @@ from .helpers import buttons_of, make_app
 
 def _success_payload(order_id: str, tg_id: int, amount: int = 790) -> dict:
     return {
-        "order_id": order_id,
+        "order_id": "prodamus-" + order_id,
+        "order_num": order_id,
         "payment_status": "success",
         "payment_status_description": "Оплачено",
         "sum": f"{amount}.00",
@@ -73,6 +74,180 @@ def test_paid_webhook_grants_access() -> None:
     asyncio.run(scenario())
 
 
+def test_paid_webhook_resolves_user_from_order_num_without_customer_extra() -> None:
+    """Prodamus order_id may be numeric; order_num identifies our local order."""
+
+    async def scenario() -> None:
+        app = await make_app()
+        tg_id = 565
+        await app.db.upsert_user(tg_id, "order_num_user", "Тест")
+        _url, _amount, order_id, _discount = await app.payments.create_payment_link(tg_id)
+
+        result = await app.payments.handle(
+            {
+                "order_id": "51250997",
+                "order_num": order_id,
+                "payment_status": "success",
+                "sum": "790",
+                "customer_phone": "+353871234567",
+            }
+        )
+
+        assert result == "paid"
+        user = await app.db.get_user(tg_id)
+        assert user is not None and user["status"] == "active"
+        assert len(app.bot.invites) == 2
+        payment = await app.db.last_successful_payment(tg_id)
+        assert payment is not None and payment["tg_id"] == tg_id
+        order = await app.db.get_order(order_id)
+        assert order is not None and order["status"] == "paid"
+
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_paid_webhook_resolves_from_tg_user_id_without_order_num() -> None:
+    async def scenario() -> None:
+        app = await make_app()
+        tg_id = 567
+        await app.db.upsert_user(tg_id, "tg_user_id_user", "Тест")
+        await app.payments.create_payment_link(tg_id)
+
+        result = await app.payments.handle(
+            {
+                "order_id": "51283964",
+                "tg_user_id": str(tg_id),
+                "payment_status": "success",
+                "sum": "790",
+                "customer_phone": "+79990001123",
+            }
+        )
+
+        assert result == "paid"
+        user = await app.db.get_user(tg_id)
+        assert user is not None and user["status"] == "active"
+        payment = await app.db.last_successful_payment(tg_id)
+        assert payment is not None and payment["tg_id"] == tg_id
+        assert len(app.bot.invites) == 2
+
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_paid_webhook_resolves_local_order_num_even_without_telegram_marker() -> None:
+    """A matched local order is authoritative even if order_num has no tg ID."""
+
+    async def scenario() -> None:
+        app = await make_app()
+        tg_id = 566
+        await app.db.upsert_user(tg_id, "order_lookup_user", "Тест")
+        order_id = "club-order-566"
+        await app.db.create_order(
+            order_id=order_id,
+            tg_id=tg_id,
+            amount=790,
+            is_recurring=True,
+        )
+
+        result = await app.payments.handle(
+            {
+                "order_id": "51250998",
+                "order_num": order_id,
+                "payment_status": "success",
+                "sum": "790",
+            }
+        )
+
+        assert result == "paid"
+        user = await app.db.get_user(tg_id)
+        assert user is not None and user["status"] == "active"
+        assert len(app.bot.invites) == 2
+
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_foreign_payment_with_missing_ids_never_guesses_unique_order() -> None:
+    async def scenario() -> None:
+        app = await make_app()
+        try:
+            tg_id = 568
+            await app.db.upsert_user(tg_id)
+            _, _, order_id, _ = await app.payments.create_foreign_link(tg_id)
+            payload = {"date": utcnow().isoformat(), "order_id": "51283964",
+                       "order_num": "", "payment_status": "success", "sum": "790.00",
+                       "currency": "usd", "currency_sum": "11.68",
+                       "customer_extra": "Инструкция по оплате зарубежной картой"}
+            assert await app.payments.handle(payload) == "unknown-user"
+            assert (await app.db.get_user(tg_id))["status"] == "new"
+            assert (await app.db.get_order(order_id))["status"] == "pending"
+            assert not app.bot.invites
+            assert not hasattr(app.payments, "reconcile_unlinked_paid_payments")
+        finally:
+            await app.db.close()
+    asyncio.run(scenario())
+
+
+def test_foreign_payment_with_ambiguous_recent_orders_is_not_guessed() -> None:
+    async def scenario() -> None:
+        app = await make_app()
+        for tg_id in (568, 569):
+            await app.db.upsert_user(tg_id, f"foreign_{tg_id}", "Тест")
+            await app.payments.create_foreign_link(tg_id)
+
+        result = await app.payments.handle(
+            {
+                "date": utcnow().isoformat(),
+                "order_id": "51283965",
+                "order_num": "",
+                "payment_status": "success",
+                "sum": "790.00",
+                "currency": "usd",
+                "customer_extra": "Инструкция по оплате зарубежной картой",
+            }
+        )
+
+        assert result == "unknown-user"
+        assert len(app.bot.invites) == 0
+        assert (await app.db.get_user(568))["status"] == "new"
+        assert (await app.db.get_user(569))["status"] == "new"
+
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
+def test_unknown_user_warning_includes_escaped_mapping_fields() -> None:
+    async def scenario() -> None:
+        app = await make_app()
+        result = await app.payments.handle(
+            {
+                "order_id": "51283964",
+                "order_num": "missing-order",
+                "customer_extra": "<test>&",
+                "payment_status": "success",
+                "sum": "790",
+            }
+        )
+
+        assert result == "unknown-user"
+        warning = next(
+            text
+            for message in app.bot.sent
+            if "непонятно, кому открыть доступ" in (text := message["text"])
+        )
+        assert "51283964" in warning
+        assert "missing-order" in warning
+        assert "<test>&" not in warning
+
+        await app.db.close()
+
+    asyncio.run(scenario())
+
+
 def test_duplicate_webhook_is_ignored() -> None:
     async def scenario() -> None:
         app = await make_app()
@@ -122,7 +297,8 @@ def test_failed_payment_sends_retry_button() -> None:
 
         result = await app.payments.handle(
             {
-                "order_id": order_id,
+                "order_id": "prodamus-" + order_id,
+                "order_num": order_id,
                 "payment_status": "fail",
                 "payment_status_description": "Недостаточно средств",
                 "sum": "790",
@@ -151,10 +327,12 @@ def test_payment_without_known_order_found_by_phone() -> None:
         app = await make_app()
         await app.db.upsert_user(559, "user559", "Тест")
         await app.db.save_contacts(559, "+79995554433", None)
+        await app.db._write("UPDATE users SET phone_verified=1 WHERE tg_id=?", (559,))
         await app.db.activate(559, utcnow() + timedelta(days=1), source="prodamus")
 
         result = await app.payments.handle(
             {
+                "order_id": "prodamus-559",
                 "payment_status": "success",
                 "sum": "790",
                 "customer_phone": "+79995554433",

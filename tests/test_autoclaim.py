@@ -132,15 +132,14 @@ def test_pending_command_lists_unmatched_payments() -> None:
     asyncio.run(scenario())
 
 
-def test_extra_without_prefix_and_tg_user_id_field_are_understood() -> None:
-    """Prodamus может вернуть ID без «tg:» или отдельным полем."""
-
+def test_bare_extra_digits_are_not_a_login_and_profile_binds_renewals() -> None:
+    """Цифры в «примечании» сами по себе доступ не открывают; привязка по заказу/profile_id — да."""
     async def scenario() -> None:
         app = await make_app()
         await app.db.upsert_user(7288954028, "maya1203000", "Майя")
 
-        # 1. customer_extra = просто число
-        first = await app.payments.handle(
+        # Произвольное примечание с цифрами без нашего заказа — НЕ выдача чужому/по догадке
+        unknown = await app.payments.handle(
             {
                 "order_id": "9000001",
                 "payment_status": "success",
@@ -148,20 +147,22 @@ def test_extra_without_prefix_and_tg_user_id_field_are_understood() -> None:
                 "customer_extra": "7288954028",
             }
         )
-        assert first == "paid"
-        assert is_active(await app.db.get_user(7288954028))
+        assert unknown == "unknown-user"
+        assert not is_active(await app.db.get_user(7288954028))
 
-        # 2. отдельное поле tg_user_id
-        second = await app.payments.handle(
+        # А первая оплата с нашим заказом привязывает profile_id, и дальше работают автосписания
+        _url, _amount, local_order, _d = await app.payments.create_payment_link(7288954028)
+        first = await app.payments.handle(
             {
                 "order_id": "9000002",
+                "order_num": local_order,
                 "payment_status": "success",
                 "sum": "790",
-                "tg_user_id": "7288954028",
+                "subscription": {"id": "4242", "profile_id": "prof-777", "payment_num": "1", "active": "1"},
             }
         )
-        assert second in {"paid", "renewed", "duplicate"}
-
+        assert first == "paid"
+        assert is_active(await app.db.get_user(7288954028))
         await app.db.close()
 
     asyncio.run(scenario())

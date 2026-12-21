@@ -74,7 +74,7 @@ if [[ $ASK -eq 1 ]]; then
   ask "ID чата обсуждений (-100…)" CHAT_ID "" 1
   say ""
   say "2/2. Prodamus"
-  ask "Адрес платёжной формы" PRODAMUS_FORM_URL "https://demo.payform.ru/" 1
+  ask "Адрес платёжной формы" PRODAMUS_FORM_URL "https://prostranstvosimvolov.payform.ru/" 1
   ask "Секретный ключ платёжной страницы" PRODAMUS_SECRET "" 1
   ask "ID подписного товара (пусто = разовые платежи)" PRODAMUS_SUBSCRIPTION_ID "" 0
   ask "Код интеграции SYS (можно пусто)" PRODAMUS_SYS "" 0
@@ -101,10 +101,10 @@ PRODAMUS_SIGN_LINKS=true
 PRODAMUS_SEND_TG_USER_ID=true
 
 WEBHOOK_HOST=0.0.0.0
-WEBHOOK_PORT=8080
+PORT=8080
 WEBHOOK_PATH=/prodamus/webhook
 
-DB_PATH=data/club.db
+DB_PATH=/app/data/club.db
 TZ=Europe/Moscow
 SUPPORT_CONTACT=
 LOG_LEVEL=INFO
@@ -173,7 +173,7 @@ WEBHOOK_URL="https://$DOMAIN/prodamus/webhook"
 say ""
 say "${BOLD}${GREEN}Готово!${OFF}"
 say ""
-say "Адрес для Prodamus (вписать в ДВА поля уведомлений):"
+say "Адрес для Prodamus (вписать в ОБА поля — обычный и «по подписке» — чтобы работали автосписания!):"
 say "   ${BOLD}$WEBHOOK_URL${OFF}"
 say ""
 say "Проверка настроек внутри контейнера:"

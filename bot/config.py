@@ -28,7 +28,7 @@ def _raw(name: str, default: str | None = None, required: bool = False) -> str |
         if required:
             raise ConfigError(
                 f"Не задана обязательная переменная окружения {name}. "
-                f"Проверьте файл .env (пример — .env.example)."
+                f"Проверьте переменные окружения (шаблон — .env.example)."
             )
         return None
     return value
@@ -38,7 +38,7 @@ def _raw(name: str, default: str | None = None, required: bool = False) -> str |
 BOT_LINK = "https://t.me/society_secrets_bot"
 
 
-def _switchable(name: str, default: str) -> str | None:
+def _switchable(name: str, default: str | None) -> str | None:
     """Ссылка из переменной окружения; значение off/none/0 полностью выключает."""
     value = _raw(name, default)
     if value is None:
@@ -73,11 +73,13 @@ def _admin_ids() -> tuple[int, ...]:
         if not chunk:
             continue
         try:
-            ids.append(int(chunk))
+            value = int(chunk)
         except ValueError as exc:
             raise ConfigError(f"ADMIN_IDS: {chunk!r} не является числовым Telegram ID") from exc
+        if value > 0:
+            ids.append(value)
     if not ids:
-        raise ConfigError("ADMIN_IDS: укажите хотя бы один ID")
+        raise ConfigError("ADMIN_IDS: укажите хотя бы один положительный Telegram ID администратора")
     return tuple(ids)
 
 
@@ -86,13 +88,12 @@ def _chat_ref(name: str, required: bool = True) -> int | str | None:
     raw = _raw(name, required=required)
     if raw is None:
         return None
-    candidate = raw if raw.startswith("@") else raw
     try:
-        return int(candidate)
+        return int(raw)
     except ValueError:
-        if not candidate.startswith("@"):
+        if not raw.startswith("@"):
             raise ConfigError(f"{name}: укажите числовой ID вида -1001234567890 или @username")
-        return candidate
+        return raw
 
 
 @dataclass(frozen=True)
@@ -140,10 +141,14 @@ class Settings:
     db_path: str
     timezone: ZoneInfo
     support_contact: str | None
-    support_url: str
     log_level: str
+    support_url: str = "https://t.me/m/gavHrzZfNjFk"
     # администраторы, добавленные прямо в боте (кнопка «👥 Администраторы»)
     extra_admin_ids: set[int] = field(default_factory=set)
+    # опциональная динамическая валютная ссылка (выключена по умолчанию)
+    prodamus_foreign_dynamic: bool = False
+    # отдельный ключ для вебхуков, если выдан sys сервисному ключу (иначе prodamus_secret)
+    prodamus_webhook_secret: str | None = None
 
     @property
     def webhook_url(self) -> str:
@@ -156,15 +161,17 @@ class Settings:
 
     @property
     def all_admin_ids(self) -> tuple[int, ...]:
-        """Главные админы из ADMIN_IDS + добавленные в боте."""
-        return tuple(dict.fromkeys((*self.admin_ids, *sorted(self.extra_admin_ids))))
+        """Главные админы из ADMIN_IDS + добавленные в боте (только положительные ID)."""
+        return tuple(
+            uid
+            for uid in dict.fromkeys((*self.admin_ids, *sorted(self.extra_admin_ids)))
+            if int(uid) > 0
+        )
 
     def is_admin(self, user_id: int | None) -> bool:
-        if user_id is None:
+        if user_id is None or user_id <= 0:
             return False
         return user_id in self.admin_ids or user_id in self.extra_admin_ids
-
-
 
 
 def load_settings() -> Settings:
@@ -174,19 +181,34 @@ def load_settings() -> Settings:
     if not form_url.endswith("/"):
         form_url += "/"
 
+    # Порт: Bothost выставляет PORT из настройки «Порт» в панели (по умолчанию 3000).
+    # WEBHOOK_PORT — локальный запасной вариант; самый низкий приоритет у устаревшего порта.
+    port_raw = _raw("PORT")
+    webhook_port = int(port_raw) if port_raw and port_raw.lstrip("-").isdigit() else _int("WEBHOOK_PORT", 3000)
+
+    # На Bothost постоянный том смонтирован в /app/data (переменная DATA_DIR).
+    default_db = str(Path(os.environ.get("DATA_DIR", "data")) / "club.db")
+    db_path = _raw("DB_PATH", default_db) or default_db
+
+    tz_name = _raw("TZ", "Europe/Moscow") or "Europe/Moscow"
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception as exc:  # noqa: BLE001
+        raise ConfigError(f"TZ: неизвестный часовой пояс {tz_name!r}") from exc
+
     return Settings(
         bot_token=_raw("BOT_TOKEN", required=True),
         admin_ids=_admin_ids(),
         channel_id=_chat_ref("CHANNEL_ID"),
         chat_id=_chat_ref("CHAT_ID"),
-        price=_int("PRICE", 790),
+        price=_int("PRICE", 790) or 790,
         currency=(_raw("CURRENCY", "rub") or "rub").lower(),
-        product_name=_raw("PRODUCT_NAME", "Подписка «Общество тайн» (1 месяц)"),
-        subscription_days=_int("SUBSCRIPTION_DAYS", 30),
-        grace_days=_int("GRACE_DAYS", 1),
-        reminder_days_before=_int("REMINDER_DAYS_BEFORE", 3),
-        invite_link_ttl_hours=_int("INVITE_LINK_TTL_HOURS", 24),
-        invite_link_uses=_int("INVITE_LINK_USES", 3),
+        product_name=_raw("PRODUCT_NAME", "Подписка «Общество тайн» (1 месяц)") or "Подписка «Общество тайн» (1 месяц)",
+        subscription_days=_int("SUBSCRIPTION_DAYS", 30) or 30,
+        grace_days=_int("GRACE_DAYS", 3) if _int("GRACE_DAYS", 3) is not None else 3,
+        reminder_days_before=_int("REMINDER_DAYS_BEFORE", 3) if _int("REMINDER_DAYS_BEFORE", 3) is not None else 3,
+        invite_link_ttl_hours=_int("INVITE_LINK_TTL_HOURS", 24) or 24,
+        invite_link_uses=_int("INVITE_LINK_USES", 3) if _int("INVITE_LINK_USES", 3) is not None else 3,
         prodamus_form_url=form_url,
         prodamus_secret=_raw("PRODAMUS_SECRET", required=True),
         prodamus_subscription_id=_int("PRODAMUS_SUBSCRIPTION_ID"),
@@ -198,18 +220,20 @@ def load_settings() -> Settings:
         prodamus_foreign_url=_switchable(
             "PRODAMUS_FOREIGN_URL", "https://payform.ru/g7d0lTx/"
         ),
-        webhook_host=_raw("WEBHOOK_HOST", "0.0.0.0"),
-        webhook_port=_int("WEBHOOK_PORT", _int("PORT", 8080)),
+        webhook_host=_raw("WEBHOOK_HOST", "0.0.0.0") or "0.0.0.0",
+        webhook_port=webhook_port,
         webhook_path=_normalize_path(_raw("WEBHOOK_PATH", "/prodamus/webhook")),
         public_base_url=_raw("PUBLIC_BASE_URL"),
         webhook_token=_raw("WEBHOOK_TOKEN"),
         pay1_enabled=_bool("PAY1_ENABLED", False),
         pay1_limit=_int("PAY1_LIMIT", 3) or 3,
-        db_path=_raw("DB_PATH", "data/club.db"),
-        timezone=ZoneInfo(_raw("TZ", "Europe/Moscow")),
+        db_path=db_path,
+        timezone=tz,
         support_contact=_raw("SUPPORT_CONTACT"),
-        support_url=_raw("SUPPORT_URL", "https://t.me/m/gavHrzZfNjFk"),
+        support_url=_raw("SUPPORT_URL", "https://t.me/m/gavHrzZfNjFk") or "https://t.me/m/gavHrzZfNjFk",
         log_level=(_raw("LOG_LEVEL", "INFO") or "INFO").upper(),
+        prodamus_foreign_dynamic=_bool("PRODAMUS_FOREIGN_DYNAMIC", False),
+        prodamus_webhook_secret=_raw("PRODAMUS_WEBHOOK_SECRET"),
     )
 
 

@@ -59,17 +59,21 @@ def foreign_request_kb(support_url: str) -> InlineKeyboardMarkup:
     )
 
 
-def quick_grant_kb(tg_id: int) -> InlineKeyboardMarkup:
-    """Кнопка админу: выдать доступ человеку, который сообщил об оплате."""
+def quick_grant_kb(tg_id: int | None) -> InlineKeyboardMarkup:
+    """Кнопки админу в уведомлении о платеже без участника (tg_id может быть None)."""
+    if tg_id is None or int(tg_id) <= 0:
+        return _kb([InlineKeyboardButton(text="👤 Найти участника", callback_data="adm:find")])
+    tg_id = int(tg_id)
     return _kb(
         [InlineKeyboardButton(text="🎁 Выдать доступ на 30 дней", callback_data=f"adm:quickgrant:{tg_id}")],
-        [InlineKeyboardButton(text="📅 Моя подписка", callback_data="status")],
+        [InlineKeyboardButton(text="👤 Карточка участника", callback_data=f"adm:card:{tg_id}")],
     )
 
 
 def paywall_kb_with_promo_reset(pay_url: str, price_label: str) -> InlineKeyboardMarkup:
     return _kb(
         [InlineKeyboardButton(text=f"💳 Оплатить в рублях {price_label}", url=pay_url)],
+        [InlineKeyboardButton(text="🌍 Оплатить в другой валюте", callback_data="cur:menu")],
         [InlineKeyboardButton(text="↩️ Убрать промокод", callback_data="promo:reset")],
     )
 
@@ -149,6 +153,7 @@ def admin_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🎁 Выдать доступ", callback_data="adm:grant"),
             InlineKeyboardButton(text="🚫 Забрать доступ", callback_data="adm:revoke"),
         ],
+        [InlineKeyboardButton(text="📅 Установить дату доступа", callback_data="adm:date")],
         [InlineKeyboardButton(text="👤 Найти участника", callback_data="adm:find")],
         [InlineKeyboardButton(text="👥 Администраторы", callback_data="adm:admins")],
         [
@@ -209,6 +214,7 @@ def user_card_kb(tg_id: int) -> InlineKeyboardMarkup:
                 text="🎁 Выдать доступ на 30 дней", callback_data=f"adm:quickgrant:{tg_id}"
             )
         ],
+        [InlineKeyboardButton(text="📅 Установить дату доступа", callback_data=f"adm:date:{tg_id}")],
         [
             InlineKeyboardButton(
                 text="🚫 Забрать доступ", callback_data=f"adm:revoke_ask:{tg_id}"
@@ -260,3 +266,11 @@ def revoke_confirm_kb(tg_id: int) -> InlineKeyboardMarkup:
 
 def cancel_kb() -> InlineKeyboardMarkup:
     return _kb([InlineKeyboardButton(text="Отмена", callback_data="adm:panel")])
+
+
+
+def date_confirm_kb() -> InlineKeyboardMarkup:
+    return _kb(
+        [InlineKeyboardButton(text="✅ Подтвердить дату", callback_data="adm:date_confirm")],
+        [InlineKeyboardButton(text="Отмена", callback_data="adm:panel")],
+    )
