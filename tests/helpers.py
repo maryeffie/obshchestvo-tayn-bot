@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import uuid
 from types import SimpleNamespace
 from typing import Any
 
@@ -49,6 +50,9 @@ class FakeBot:
         self.unbanned: list[tuple[Any, int]] = []
         self.blocked_users: set[int] = set()
         self.member_status = "administrator"  # статус человека в канале и чате
+        self.member_status_by_chat: dict = {}
+        self.join_approvals: list[tuple] = []
+        self.join_declines: list[tuple] = []
         self.deleted: list[tuple[int, int]] = []
         self.session = SimpleNamespace(close=self._noop)
 
@@ -63,13 +67,14 @@ class FakeBot:
         self.sent.append({"chat_id": chat_id, "text": text, "keyboard": reply_markup, **kwargs})
         return SimpleNamespace(message_id=next(_counter))
 
-    async def create_chat_invite_link(self, chat_id, name=None, member_limit=None, expire_date=None):
+    async def create_chat_invite_link(self, chat_id, name=None, member_limit=None, expire_date=None, creates_join_request=None, **kwargs):
         self.invites.append(
             {
                 "chat_id": chat_id,
                 "name": name,
                 "member_limit": member_limit,
                 "expire_date": expire_date,
+                "creates_join_request": creates_join_request,
             }
         )
         return SimpleNamespace(invite_link=f"https://t.me/+invite{next(_counter)}")
@@ -82,12 +87,21 @@ class FakeBot:
         self.unbanned.append((chat_id, user_id))
         return True
 
+    async def get_chat_member(self, chat_id, user_id):
+        status = self.member_status_by_chat.get((chat_id, user_id), self.member_status)
+        return SimpleNamespace(status=status, can_invite_users=True)
+
+    async def approve_chat_join_request(self, chat_id, user_id):
+        self.join_approvals.append((chat_id, user_id))
+        return True
+
+    async def decline_chat_join_request(self, chat_id, user_id):
+        self.join_declines.append((chat_id, user_id))
+        return True
+
     async def delete_message(self, chat_id, message_id):
         self.deleted.append((chat_id, message_id))
         return True
-
-    async def get_chat_member(self, chat_id, user_id):
-        return SimpleNamespace(status=self.member_status, can_invite_users=True)
 
     # ------------------------------------------------------------------ helpers
 
@@ -175,6 +189,16 @@ class FakeApp:
             tried="tg_user_id",
             remote=self.remote_ok,
         )
+
+
+async def checkout_destination(app: FakeApp, url: str) -> str:
+    """Получаем сохранённую ссылку для проверок параметров платёжной формы."""
+    from urllib.parse import urlsplit
+
+    token = urlsplit(url).path.rsplit("/", 1)[-1]
+    order = await app.db.get_order_by_checkout_token(token)
+    assert order and order["checkout_url"]
+    return order["checkout_url"]
 
 
 async def make_app(**overrides) -> FakeApp:

@@ -19,6 +19,7 @@ from aiohttp import web
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
+from bot import __version__
 from bot.app import App
 from bot.config import ConfigError, load_settings
 from bot.handlers import admin, user
@@ -30,6 +31,7 @@ log = logging.getLogger("club")
 COMMANDS = [
     BotCommand(command="start", description="Вступить в «Общество тайн»"),
     BotCommand(command="status", description="Моя подписка"),
+    BotCommand(command="myid", description="Мой числовой Telegram ID"),
     BotCommand(command="help", description="Помощь"),
 ]
 
@@ -67,6 +69,7 @@ async def preflight(app: App) -> None:
         f"Чат: <code>{settings.chat_id}</code>\n"
         f"Вебхук: <code>{settings.webhook_url}</code>\n"
         f"Рекуррент: {'да' if settings.is_recurrent else 'нет'}\n"
+        f"Сборка: <code>{__version__}</code>\n"
         "Панель управления: /admin"
     )
     if problems:
@@ -138,6 +141,16 @@ async def main() -> None:
     log.info("Запуск бота «Общество тайн»…")
 
     app = await App.build(settings)
+
+    # Сверка ДО старта планировщика и приёма обновлений:
+    # 1) зачисляем оплаты, которые хранились непривязанными, но теперь узнаём (profile_id/заказ);
+    # 2) возвращаем статус active тем, кто числился expired, хотя период оплачен или подписка активна.
+    # Это защищает людей от напоминаний/кика в первый тик после перезапуска.
+    try:
+        replay = await app.payments.replay_unapplied_payments()
+        log.info("Проверка непривязанных оплат при старте: %s", replay)
+    except Exception:  # noqa: BLE001
+        log.exception("Не удалось выполнить сверку непривязанных оплат при старте")
 
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher.include_router(_group_hint_router(settings))

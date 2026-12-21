@@ -11,7 +11,7 @@ from ..filters import PrivateChat
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, ChatJoinRequest, Message
 
 from .. import texts
 from ..app import App
@@ -54,9 +54,22 @@ def build_router(app: App) -> Router:
     # ------------------------------------------------------------------ утилиты
 
     async def send_paywall(message: Message, tg_id: int, promo_code: str | None = None) -> None:
-        url, amount, _order_id, discount = await payments.create_payment_link(
+        # Если человек УЖЕ числится с активной подпиской Prodamus — новая рублёвая
+        # ссылка subscription=... вернёт «Для вашего профиля данная подписка уже активирована».
+        user = await db.get_user(tg_id)
+        if user is not None and int(user.get("prodamus_active") or 0) == 1 and is_active(user):
+            await message.answer(
+                texts.ALREADY_AUTO_MEMBER.format(
+                    date=fmt_date(from_iso(user.get("paid_until")), settings.timezone)
+                ),
+                reply_markup=member_kb(show_cancel=can_cancel(user)),
+            )
+            return
+
+        url, amount, order_id, discount = await payments.create_payment_link(
             tg_id, promo_code=promo_code
         )
+        button_url = await payments.checkout_button_url(order_id, url)
         amount_label = fmt_price(amount, settings.currency)
         if discount and promo_code:
             text = texts.BEFORE_PAYMENT_WITH_PROMO.format(
@@ -65,13 +78,13 @@ def build_router(app: App) -> Router:
                 price=amount_label,
                 base_price=price_label,
             )
-            keyboard = paywall_kb_with_promo_reset(url, amount_label)
+            keyboard = paywall_kb_with_promo_reset(button_url, amount_label)
         else:
             text = texts.BEFORE_PAYMENT.format(price=price_label)
             keyboard = paywall_kb(
-                url,
+                button_url,
                 amount_label,
-                with_foreign=bool(settings.prodamus_foreign_url),
+                with_foreign=bool(settings.prodamus_foreign_url or settings.support_url),
             )
         await message.answer(text, reply_markup=keyboard, disable_web_page_preview=True)
 
@@ -143,10 +156,14 @@ def build_router(app: App) -> Router:
         # как только человек объявился в боте — ищем её по телефону/почте
         claimed_until = await payments.claim_unmatched(user["tg_id"])
         if claimed_until is not None:
+            await access.lift_ban(user["tg_id"])
+            fresh = await db.get_user(user["tg_id"])
+            kb = await access.access_keyboard(show_cancel=can_cancel(fresh))
             await message.answer(
                 texts.PAID_CLAIM_FOUND.format(
                     date=fmt_date(claimed_until, settings.timezone)
-                )
+                ),
+                reply_markup=kb,
             )
             return
         if is_active(user):
@@ -187,23 +204,16 @@ def build_router(app: App) -> Router:
 
         tg_id = message.from_user.id
         await db.upsert_user(tg_id, message.from_user.username, message.from_user.first_name)
-        discount = max(1, settings.price - 1)
-        order_id = payments.new_order_id(tg_id)
-        await db.create_order(
-            order_id=order_id,
-            tg_id=tg_id,
-            amount=settings.price,
-            is_recurring=settings.is_recurrent,
-        )
-        url = app_prodamus.payment_url(tg_id, order_id, settings.price, discount)
+        url, _amount, order_id, discount_value = await payments.create_test_payment_link(tg_id)
+        button_url = await payments.checkout_button_url(order_id, url)
         await message.answer(
             texts.PAY1_LINK.format(
                 price=price_label,
-                discount=fmt_price(discount, settings.currency),
+                discount=fmt_price(discount_value, settings.currency),
                 one=fmt_price(1, settings.currency),
                 left=max(0, settings.pay1_limit - used),
             ),
-            reply_markup=pay_url_kb(url, "Оплатить 1 ₽"),
+            reply_markup=pay_url_kb(button_url, "Оплатить 1 ₽"),
         )
         await access.notify_admins(
             "🧪 <b>Тестовая оплата за 1 ₽</b>\n\n"
@@ -216,6 +226,14 @@ def build_router(app: App) -> Router:
     async def cmd_help(message: Message) -> None:
         await message.answer(
             texts.HELP.format(support=settings.support_contact or "администратора клуба")
+        )
+
+    @router.message(Command("myid", "id"))
+    async def cmd_myid(message: Message) -> None:
+        if message.from_user is None:
+            return
+        await message.answer(
+            f"🆔 Ваш Telegram ID: <code>{message.from_user.id}</code>"
         )
 
     # ---------------------------------------------------------- оплата / вступление
@@ -319,10 +337,14 @@ def build_router(app: App) -> Router:
         if claimed_until is not None:
             await call.answer("Оплата нашлась — доступ открыт ✅", show_alert=True)
             if call.message is not None:
+                await access.lift_ban(tg_id)
+                fresh = await db.get_user(tg_id)
+                kb = await access.access_keyboard(show_cancel=can_cancel(fresh))
                 await call.message.answer(
                     texts.PAID_CLAIM_FOUND.format(
                         date=fmt_date(claimed_until, settings.timezone)
-                    )
+                    ),
+                    reply_markup=kb,
                 )
             return
         await call.answer("Передали администратору ✅", show_alert=False)
@@ -422,6 +444,38 @@ def build_router(app: App) -> Router:
             await message.answer(
                 texts.WELCOME.format(price=price_label), reply_markup=welcome_kb()
             )
+
+    # ---------------------------------------------------- авто-одобрение заявок
+
+    @router.chat_join_request()
+    async def on_chat_join_request(event: ChatJoinRequest) -> None:
+        """Автоматически одобряем заявку на вступление по ссылке с заявкой у активных участников.
+
+        ВАЖНО (честные ограничения Bot API): это работает, только если человек САМ
+        перешёл по ссылке с `creates_join_request=True`. Наши основные ссылки — обычные
+        (по ним человек входит сразу одним нажатием после оплаты). Бот НЕ может
+        «добавить насильно» человека со статусом left.
+        """
+        chat = getattr(event, "chat", None)
+        from_user = getattr(event, "from_user", None)
+        if chat is None or from_user is None:
+            return
+        chat_id = getattr(chat, "id", None)
+        tg_id = getattr(from_user, "id", None)
+        if tg_id is None or int(tg_id) <= 0:
+            return
+        allowed_ids = {str(settings.channel_id), str(settings.chat_id)}
+        if chat_id is None or str(chat_id) not in allowed_ids:
+            return
+        user = await db.get_user(int(tg_id))
+        has_access = is_active(user) or bool(
+            user and int(user.get("prodamus_active") or 0) == 1 and user.get("status") == "active"
+        )
+        if has_access or int(tg_id) in settings.all_admin_ids:
+            try:
+                await bot.approve_chat_join_request(chat_id=chat_id, user_id=int(tg_id))
+            except TelegramAPIError as exc:
+                log.warning("Не удалось одобрить заявку %s в %s: %s", tg_id, chat_id, exc)
 
     return router
 

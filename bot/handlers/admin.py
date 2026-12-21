@@ -6,7 +6,8 @@ import html
 import json
 import logging
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
+from html import escape
 
 import aiohttp
 
@@ -26,6 +27,7 @@ from ..keyboards import (
     revoke_confirm_kb,
     user_card_kb,
     back_to_panel_kb,
+    date_confirm_kb,
     remind_all_kb,
     cancel_kb,
     promos_kb,
@@ -38,6 +40,7 @@ from ..utils import (
     fmt_datetime,
     fmt_price,
     human_username,
+    is_active,
     to_iso,
     utcnow,
 )
@@ -52,6 +55,9 @@ class AdminStates(StatesGroup):
     grant_user = State()
     grant_days = State()
     revoke_user = State()
+    date_user = State()
+    date_value = State()
+    date_confirm = State()
     find_user = State()
     cancel_user = State()
     promo_code = State()
@@ -120,8 +126,36 @@ def build_router(app: App) -> Router:
     @router.message(Command("chatid"), is_admin)
     async def cmd_chatid(message: Message) -> None:
         await message.answer(
-            f"chat_id: <code>{message.chat.id}</code>\nтип чата: {message.chat.type}"
+            f"chat_id текущего диалога: <code>{message.chat.id}</code> (личка с ботом)\n\n"
+            "Как узнать ID закрытого канала или группы чата:\n"
+            "• <b>Перешлите</b> в эту личку с ботом любой пост <b>из канала</b> — я сразу напишу его ID для <code>CHANNEL_ID</code>.\n"
+            "• <b>Перешлите</b> сообщение <b>из группы чата обсуждений</b> — напишу его ID для <code>CHAT_ID</code>.\n"
+            "Либо посмотрите ссылку вида <code>t.me/c/2471841234/…</code> — ID канала будет <code>-1002471841234</code>."
         )
+
+    @router.message(F.forward_origin, is_admin)
+    async def on_forwarded_origin(message: Message) -> None:
+        """Админ переслал пост из канала или сообщение из группы — подсказываем точный ID."""
+        origin = message.forward_origin
+        chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        if chat is None or getattr(chat, "id", None) is None:
+            await message.answer(
+                "Это пересланное личное сообщение от человека (ID самого чата канала/группы не виден).\n"
+                "Перешлите мне в личку <b>пост из закрытого канала</b> (для CHANNEL_ID) или <b>сообщение из группы</b> (для CHAT_ID)."
+            )
+            return
+        chat_type = str(getattr(chat, "type", "") or "")
+        if chat_type == "channel":
+            await message.answer(
+                f"Это пост из канала.\n\n<b>ID канала:</b> <code>{chat.id}</code>\n\n"
+                "Вставьте это число в поле <b>CHANNEL_ID</b> в переменных окружения на Bothost."
+            )
+        else:
+            await message.answer(
+                f"Это сообщение из группы/чата (тип: <code>{escape(chat_type or 'unknown')}</code>).\n\n"
+                f"<b>ID чата:</b> <code>{chat.id}</code>\n\n"
+                "Для группы обсуждений вставьте это число в поле <b>CHAT_ID</b> на Bothost."
+            )
 
     @router.message(Command("fakepay"), is_admin)
     async def cmd_fakepay(message: Message) -> None:
@@ -148,7 +182,7 @@ def build_router(app: App) -> Router:
             order_id=order_id,
             tg_id=tg_id,
             amount=amount,
-            is_recurring=settings.is_recurrent,
+            is_recurring=False,  # фиктивный заказ: тестируем цепочку вебхука, а не реальный тариф Prodamus
         )
         data = {
             "order_id": order_id,
@@ -388,6 +422,14 @@ def build_router(app: App) -> Router:
                 reply_markup=back_to_panel_kb(),
             )
             return
+        if int(user.get("prodamus_active") or 0) == 1:
+            await message.answer(
+                "У этого участника активная подписка в Prodamus — ссылку «купить новую подписку» ему не шлём "
+                "(Prodamus ответит «подписка уже активирована»). Свои письма перед списанием Prodamus отправляет сам. "
+                "Для проверки напоминания выберите участника с ручным продлением.",
+                reply_markup=back_to_panel_kb(),
+            )
+            return
         paid_until = from_iso(user["paid_until"])
         assert paid_until is not None
         stage = tasks.stage_for(paid_until, utcnow()) or 1
@@ -561,14 +603,22 @@ def build_router(app: App) -> Router:
         tg_id = int(target) if target else message.from_user.id
         await db.upsert_user(tg_id)
         order_id = payments.new_order_id(tg_id)
+        # Тест без Prodamus — локальный тестовый заказ не должен ставить prodamus_active=1
+        # (иначе бот потом считал бы, что у тестового участника есть реальная подписка в Prodamus).
+        await db.create_order(
+            order_id=order_id,
+            tg_id=tg_id,
+            amount=settings.price,
+            is_recurring=False,
+        )
         result = await payments.handle(
             {
-                "order_id": order_id,
+                "order_id": f"testpay-{order_id}",
+                "order_num": order_id,
                 "payment_status": "success",
                 "payment_status_description": "Тестовая оплата из бота",
                 "sum": str(settings.price),
-                "customer_extra": str(tg_id),
-                "notification_code": "test",
+                "customer_extra": f"order:{order_id}",
             }
         )
         user = await db.get_user(tg_id)
@@ -805,10 +855,16 @@ def build_router(app: App) -> Router:
         """Выдача доступа по кнопке из уведомления «Я оплатил»."""
         if call.data is None:
             return
+        raw_id = call.data.rsplit(":", 1)[-1]
         try:
-            tg_id = int(call.data.rsplit(":", 1)[1])
+            if not raw_id.isdigit() or len(raw_id) > 19:
+                raise ValueError("bad tg_id")
+            tg_id = int(raw_id)
         except (IndexError, ValueError):
             await call.answer("Не понял, кому выдавать доступ", show_alert=True)
+            return
+        if tg_id <= 0 or tg_id >= 2**63:
+            await call.answer("Неверный Telegram ID", show_alert=True)
             return
         await call.answer("Выдаю доступ…")
         await db.upsert_user(tg_id)
@@ -933,46 +989,184 @@ def build_router(app: App) -> Router:
         if call.message is not None:
             await call.message.answer(texts.ADMIN_ASK_USER_FIND, reply_markup=cancel_kb())
 
-    @router.message(AdminStates.find_user, is_admin, F.text)
-    async def find_user(message: Message, state: FSMContext) -> None:
-        tg_id, user = await resolve_target(message)
-        await state.clear()
-        if tg_id is None:
-            await message.answer(texts.ADMIN_USER_NOT_FOUND, reply_markup=back_to_panel_kb())
-            return
-        user = user or await db.get_user(int(tg_id))
+    async def render_user_card(tg_id: int) -> str:
+        user = await db.get_user(tg_id)
         if user is None:
-            await db.upsert_user(int(tg_id))
-            user = await db.get_user(int(tg_id))
+            await db.upsert_user(tg_id)
+            user = await db.get_user(tg_id)
         assert user is not None
-        last_payment = await db.last_successful_payment(int(tg_id))
-        await message.answer(
-            texts.ADMIN_USER_CARD.format(
-                username=human_username(user),
-                tg_id=user["tg_id"],
-                first_name=user.get("first_name") or "—",
-                status=STATUS_LABELS.get(user["status"], user["status"]),
-                paid_until=fmt_datetime(user.get("paid_until"), settings.timezone),
-                last_payment=(
-                    f"{fmt_price(last_payment['amount'], settings.currency)}, "
-                    f"{fmt_datetime(last_payment['created_at'], settings.timezone)}"
-                    if last_payment
-                    else "—"
-                ),
-                autorenew="включено" if int(user.get("auto_renew", 1)) else "отключено",
-                source=user.get("access_source") or "—",
-                phone=user.get("phone") or "—",
-                created=fmt_date(user.get("created_at"), settings.timezone),
+        last_payment = await db.last_successful_payment(tg_id)
+        pd_status = "активна (автосписания у Prodamus)" if int(user.get("prodamus_active") or 0) == 1 else "не подтверждена/ручной режим"
+        return texts.ADMIN_USER_CARD.format(
+            username=human_username(user),
+            tg_id=user["tg_id"],
+            first_name=user.get("first_name") or "—",
+            status=STATUS_LABELS.get(user["status"], user["status"]) + (f"; подписка Prodamus: {pd_status}" if is_active(user) else ""),
+            paid_until=fmt_datetime(user.get("paid_until"), settings.timezone),
+            last_payment=(
+                f"{fmt_price(last_payment['amount'], settings.currency)}, "
+                f"{fmt_datetime(last_payment['created_at'], settings.timezone)}"
+                if last_payment
+                else "—"
             ),
-            reply_markup=user_card_kb(int(user["tg_id"])),
+            autorenew="включено" if int(user.get("auto_renew", 1)) else "отключено",
+            source=user.get("access_source") or "—",
+            phone=user.get("phone") or "—",
+            created=fmt_date(user.get("created_at"), settings.timezone),
         )
 
-    # ---------------------------------------------------------- промокоды
+    @router.message(AdminStates.find_user, is_admin, F.text)
+    async def find_user(message: Message, state: FSMContext) -> None:
+        tg_id, _user = await resolve_target(message)
+        await state.clear()
+        if tg_id is None or tg_id <= 0 or tg_id >= 2**63:
+            await message.answer(texts.ADMIN_USER_NOT_FOUND, reply_markup=back_to_panel_kb())
+            return
+        await message.answer(
+            await render_user_card(int(tg_id)),
+            reply_markup=user_card_kb(int(tg_id)),
+        )
 
-    @router.callback_query(F.data == "adm:promos", is_admin)
-    async def cb_promos(call: CallbackQuery, state: FSMContext) -> None:
+    @router.callback_query(F.data.startswith("adm:card:"), is_admin)
+    async def cb_user_card(call: CallbackQuery) -> None:
+        await call.answer()
+        raw_id = (call.data or "").rsplit(":", 1)[-1]
+        if not raw_id.isdigit() or not 0 < int(raw_id) < 2**63 or call.message is None:
+            return
+        tg_id = int(raw_id)
+        await message_send_card(call.message, tg_id)
+
+    async def message_send_card(message: Message, tg_id: int) -> None:
+        await message.answer(
+            await render_user_card(tg_id),
+            reply_markup=user_card_kb(tg_id),
+        )
+
+    # ------------------------------------------- точная дата доступа (manual)
+
+    async def ask_access_date(message: Message, state: FSMContext, tg_id: int) -> None:
+        user = await db.get_user(tg_id)
+        await state.update_data(date_tg_id=tg_id)
+        await state.set_state(AdminStates.date_value)
+        await message.answer(
+            texts.ADMIN_DATE_ASK.format(
+                user=escape(human_username(user or {"tg_id": tg_id})),
+                tg_id=tg_id,
+                timezone=escape(str(settings.timezone)),
+            ),
+            reply_markup=cancel_kb(),
+        )
+
+    @router.callback_query(F.data == "adm:date", is_admin)
+    async def cb_date_start(call: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await state.set_state(AdminStates.date_user)
+        await call.answer()
+        if call.message is not None:
+            await call.message.answer(texts.ADMIN_DATE_ASK_USER, reply_markup=cancel_kb())
+
+    @router.callback_query(F.data.startswith("adm:date:"), is_admin)
+    async def cb_date_from_card(call: CallbackQuery, state: FSMContext) -> None:
+        raw = (call.data or "").rsplit(":", 1)[-1]
+        if not raw.isdigit() or len(raw) > 19 or not 0 < int(raw) < 2**63:
+            await call.answer("Не удалось определить пользователя", show_alert=True)
+            return
         await state.clear()
         await call.answer()
+        if call.message is not None:
+            await ask_access_date(call.message, state, int(raw))
+
+    @router.message(AdminStates.date_user, is_admin, F.text)
+    async def date_user(message: Message, state: FSMContext) -> None:
+        raw = (message.text or "").strip()
+        if raw.isdigit() and (len(raw) > 19 or not 0 < int(raw) < 2**63):
+            await message.answer(texts.ADMIN_USER_NOT_FOUND, reply_markup=cancel_kb())
+            return
+        tg_id, _user = await resolve_target(message)
+        if tg_id is None or not 0 < tg_id < 2**63:
+            await message.answer(texts.ADMIN_USER_NOT_FOUND, reply_markup=cancel_kb())
+            return
+        await ask_access_date(message, state, tg_id)
+
+    @router.message(AdminStates.date_value, is_admin, F.text)
+    async def date_value(message: Message, state: FSMContext) -> None:
+        value = (message.text or "").strip()
+        try:
+            if not re.fullmatch(r"\d{2}\.\d{2}\.\d{4}", value):
+                raise ValueError("date format")
+            until = datetime.strptime(value, "%d.%m.%Y").replace(
+                hour=23, minute=59, second=59, tzinfo=settings.timezone
+            )
+            if until <= utcnow():
+                raise ValueError("past date")
+        except ValueError:
+            await message.answer(texts.ADMIN_DATE_INVALID, reply_markup=cancel_kb())
+            return
+        data = await state.get_data()
+        tg_id = data.get("date_tg_id")
+        if not isinstance(tg_id, int) or tg_id <= 0:
+            await state.clear()
+            await message.answer(texts.ADMIN_CANCELLED, reply_markup=back_to_panel_kb())
+            return
+        user = await db.get_user(tg_id)
+        keys = ("status", "paid_until", "exact_access_end", "last_payment_at", "auto_renew", "cancelled_at", "updated_at")
+        snapshot = {key: user.get(key) for key in keys} if user else None
+        old_until = from_iso(user.get("paid_until")) if user else None
+        warning = "⚠️ <b>Новый срок короче текущего.</b>\n\n" if old_until and until < old_until else ""
+        await state.update_data(date_until=to_iso(until), date_expected=snapshot)
+        await state.set_state(AdminStates.date_confirm)
+        await message.answer(
+            texts.ADMIN_DATE_CONFIRM.format(
+                user=escape(human_username(user or {"tg_id": tg_id})), tg_id=tg_id,
+                old=fmt_datetime(old_until, settings.timezone),
+                status=STATUS_LABELS.get(user.get("status"), "неизвестен") if user else "нет в базе",
+                new=fmt_datetime(until, settings.timezone), timezone=escape(str(settings.timezone)),
+                warning=warning,
+            ),
+            reply_markup=date_confirm_kb(),
+        )
+
+    @router.callback_query(AdminStates.date_confirm, F.data == "adm:date_confirm", is_admin)
+    async def cb_date_confirm(call: CallbackQuery, state: FSMContext) -> None:
+        data = await state.get_data()
+        await state.clear()
+        await call.answer()
+        tg_id = data.get("date_tg_id")
+        until = from_iso(data.get("date_until"))
+        if (
+            call.from_user is None or not isinstance(tg_id, int) or tg_id <= 0
+            or until is None or until <= utcnow()
+        ):
+            if call.message is not None:
+                await call.message.answer(texts.ADMIN_DATE_INVALID, reply_markup=back_to_panel_kb())
+            return
+        expected = data.get("date_expected")
+        if not await db.set_access_until_exact(tg_id, until, expected, call.from_user.id):
+            if call.message is not None:
+                await call.message.answer(texts.ADMIN_DATE_CONFLICT, reply_markup=back_to_panel_kb())
+            return
+        user = await db.get_user(tg_id)
+        name = escape(human_username(user or {"tg_id": tg_id}))
+        result = texts.ADMIN_DATE_CHANGED.format(
+            user=name, date=fmt_date(until, settings.timezone), timezone=escape(str(settings.timezone))
+        )
+        if not is_active(expected):
+            ok, _error = await access.send_access(
+                tg_id, paid_until=until,
+                text=texts.ACCESS_UNTIL_MANUAL.format(date=fmt_date(until, settings.timezone)),
+            )
+            result += texts.ADMIN_DATE_CHANGED_INVITES if ok else texts.ADMIN_DATE_CHANGED_FAILED
+        if call.message is not None:
+            await call.message.answer(result, reply_markup=back_to_panel_kb())
+
+    @router.callback_query(F.data == "adm:date_confirm", is_admin)
+    async def cb_date_expired(call: CallbackQuery) -> None:
+        await call.answer("Подтверждение устарело. Начните изменение даты заново.", show_alert=True)
+
+    # ---------------------------------------------------------- промокоды
+    # ---------------------------------------------------------- промокоды
+
+    async def _promos_text() -> tuple[str, list[dict]]:
         promos = await db.list_promos()
         if not promos:
             text = texts.ADMIN_PROMO_LIST_EMPTY
@@ -988,8 +1182,24 @@ def build_router(app: App) -> Router:
                     + (f", до {fmt_date(expires, settings.timezone)}" if expires else "")
                 )
             text = texts.ADMIN_PROMO_LIST_HEADER + "\n".join(lines)
+        return text, promos
+
+    @router.message(Command("promos"), is_admin)
+    async def cmd_promos(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        text, promos = await _promos_text()
+        await message.answer(text, reply_markup=promos_kb(promos))
+
+    @router.callback_query(F.data == "adm:promos", is_admin)
+    async def cb_promos(call: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await call.answer()
+        text, promos = await _promos_text()
         if call.message is not None:
-            await call.message.edit_text(text, reply_markup=promos_kb(promos))
+            try:
+                await call.message.edit_text(text, reply_markup=promos_kb(promos))
+            except Exception:  # noqa: BLE001
+                await call.message.answer(text, reply_markup=promos_kb(promos))
 
     @router.callback_query(F.data.startswith("adm:promo_off:"), is_admin)
     async def cb_promo_off(call: CallbackQuery) -> None:

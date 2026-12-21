@@ -1,4 +1,7 @@
-FROM python:3.12-slim
+# Для Bothost без кастомного Dockerfile платформа сгенерирует свой образ и запустит main.py.
+# Если включена галочка «Использовать собственный Dockerfile», сборка идёт по этому файлу
+# (CMD запускает ту же точку входа python main.py).
+FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -12,6 +15,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN mkdir -p /app/data
+RUN mkdir -p /app/data && chmod 777 /app/data
 
-CMD ["python", "run.py"]
+EXPOSE 3000
+
+CMD ["python", "main.py"]

@@ -3,10 +3,12 @@
 
     python scripts/check_prodamus.py
 
-Скрипт ничего не оплачивает: он формирует тестовую ссылку на 1 ₽ с подписью,
-открывает её и смотрит реакцию формы:
+Скрипт ничего не оплачивает: он формирует проверочную ссылку на сумму из переменной PRICE
+(по умолчанию 790 ₽ — до страницы ввода карты дело просто не доходит), с tariff-подпиской
+`subscription` из PRODAMUS_SUBSCRIPTION_ID (если задан) и нашим локальным `order_id` в заказе,
+открывает её (без перехода по редиректам) и смотрит код ответа:
     HTTP 200 — подпись принята, форма отрисуется покупателю;
-    HTTP 3xx — Prodamus отбросил параметры (обычно из-за подписи).
+    HTTP 4xx — запрос или подпись отклонены.
 
 Если основной вариант отклонён, скрипт перебирает альтернативные форматы
 подписи и подсказывает, какой принимает ваша форма.
@@ -70,12 +72,18 @@ def main() -> int:
     print(f"Проверю подпись на тестовом заказе на {price} ₽ (оплата НЕ пройдёт).")
     print()
 
+    subscription_id = (os.getenv("PRODAMUS_SUBSCRIPTION_ID") or "").strip()
     base = {
         "do": "pay",
         "order_id": "check-signature-nopay",
-        "customer_extra": "tg:0",
+        "customer_extra": "order:check-signature-nopay",
         "products": [{"name": product, "price": price, "quantity": "1", "type": "service"}],
     }
+    if subscription_id:
+        base["subscription"] = subscription_id
+        print(f"Тариф подписки в ссылке: subscription={subscription_id} (оплата НЕ совершается)")
+    else:
+        print("⚠️ PRODAMUS_SUBSCRIPTION_ID не задан — проверяется разовый платёж без subscription")
 
     variants = {
         "UTF-8 JSON + экранированные «/» (наш вариант)": sign_payload(base, secret),

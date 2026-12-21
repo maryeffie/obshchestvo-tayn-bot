@@ -1,18 +1,22 @@
+# Для своего VPS (не для Bothost — Bothost собирает контейнер сам).
+# Запуск: заполнить .env (образец .env.example), вписать свой домен в deploy/Caddyfile и выполнить:
+#   docker compose up -d --build
 services:
   bot:
     build: .
     container_name: obshchestvo-tayn-bot
     env_file: .env
+    environment:
+      # Порт HTTP-приёмника внутри контейнера — Caddy ниже проксирует на него же.
+      PORT: "8080"
+      WEBHOOK_HOST: "0.0.0.0"
     restart: unless-stopped
     volumes:
       - ./data:/app/data
     ports:
-      # наружу нужен только вебхук; HTTPS лучше отдать Caddy ниже
+      # Наружу порт напрямую не публикуем: доступ через Caddy по HTTPS (443).
       - "127.0.0.1:8080:8080"
 
-  # Автоматический HTTPS для вебхука Prodamus.
-  # Замените club.example.com на свой домен и укажите его в PRODAMUS_WEBHOOK:
-  #   PUBLIC_BASE_URL=https://club.example.com
   caddy:
     image: caddy:2-alpine
     container_name: obshchestvo-tayn-caddy

@@ -73,11 +73,11 @@ def test_foreign_payment_grants_month_without_autorenew() -> None:
         # Prodamus присылает платёж в валюте плательщика — 9 евро
         result = await app.payments.handle(
             {
-                "order_id": order_id,
+                "order_id": "pd-foreign-900",
+                "order_num": order_id,
                 "payment_status": "success",
                 "sum": "9",
                 "currency": "eur",
-                "customer_extra": "tg:802",
             }
         )
         assert result == "paid"

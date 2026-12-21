@@ -38,10 +38,13 @@ def now_iso() -> str:
 
 
 def fmt_price(amount: int | float, currency: str = "rub") -> str:
-    """790 -> '790 ₽'."""
+    """790 -> '790 ₽', 11.68 USD -> '11.68 $' (дробную сумму не округляем)."""
     symbols = {"rub": "₽", "usd": "$", "eur": "€", "kzt": "₸", "byn": "Br"}
-    amount = int(round(amount))
-    human = f"{amount:,}".replace(",", " ")
+    value = float(amount)
+    if value.is_integer():
+        human = f"{int(value):,}".replace(",", " ")
+    else:
+        human = f"{value:,.2f}".replace(",", " ").rstrip("0").rstrip(".")
     return f"{human} {symbols.get(currency.lower(), currency.upper())}"
 
 

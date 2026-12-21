@@ -150,12 +150,37 @@ class AccessService:
             )
         return ok, error
 
-    async def send_renewed(self, tg_id: int, paid_until: datetime) -> tuple[bool, str | None]:
+    async def send_renewed(
+        self,
+        tg_id: int,
+        paid_until: datetime,
+        *,
+        show_cancel: bool = True,
+    ) -> tuple[bool, str | None]:
+        """Одно сообщение о продлении.
+
+        - Если человек УЖЕ внутри канала и чата — никаких лишних ссылок (именно на
+          них Telegram пишет «ссылка недействительна» уже состоящим людям), просто
+          честное подтверждение продления.
+        - Если человека нет в канале/чате или его исключили (kicked/left) — снимаем
+          бан и в этом же сообщении даём рабочие кнопки-ссылки.
+        """
+        statuses = await self.lift_ban(tg_id)
+        already_inside = all(
+            st in INSIDE_STATUSES for st in statuses.values()
+        )
         text = texts.PAYMENT_RENEWED.format(
             date=fmt_date(paid_until, self.settings.timezone),
             price=fmt_price(self.settings.price, self.settings.currency),
         )
-        return await self._safe_send(tg_id, text, member_kb(show_cancel=True))
+        if already_inside:
+            return await self._safe_send(tg_id, text, member_kb(show_cancel=show_cancel))
+        try:
+            keyboard = await self.access_keyboard(show_cancel=show_cancel)
+        except TelegramAPIError as exc:
+            log.exception("Не удалось создать ссылки при продлении")
+            return False, str(exc)
+        return await self._safe_send(tg_id, text, keyboard)
 
     async def send_reminder(
         self,
@@ -253,26 +278,28 @@ class AccessService:
     async def notify_payment(
         self,
         tg_id: int,
-        amount: int,
+        amount: int | float,
         *,
         renewal: bool = False,
         promo_code: str | None = None,
         username: str | None = None,
         currency: str | None = None,
     ) -> None:
+        import html
+
         user = await self.db.get_user(tg_id)
         template = (
             texts.PAYMENT_ADMIN_NOTICE_RENEWAL if renewal else texts.PAYMENT_ADMIN_NOTICE
         )
         extra = ""
         if promo_code:
-            extra += f"Промокод: <code>{promo_code}</code>\n"
+            extra += f"Промокод: <code>{html.escape(str(promo_code))}</code>\n"
         until = from_iso(user["paid_until"]) if user else None
         if until:
             extra += f"Доступ до: {fmt_date(until, self.settings.timezone)}"
         await self.notify_admins(
             template.format(
-                username=username or human_username(user),
+                username=html.escape(str(username or human_username(user))),
                 tg_id=tg_id,
                 amount=fmt_price(amount, currency or self.settings.currency),
                 extra=extra,

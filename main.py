@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Запуск бота. Дублирует run.py — на случай, если хостинг ищет main.py."""
+"""Основная точка входа бота (Bothost, Docker, ручной запуск). Запускает приложение из run.py."""
 
 from __future__ import annotations
 
